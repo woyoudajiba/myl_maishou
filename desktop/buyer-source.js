@@ -34,6 +34,7 @@ function buildBuyerSource(item, marketplace = null) {
     priceTiers: Array.isArray(details.priceTiers) ? details.priceTiers.slice(0,40) : [],
     resaleFloor: Number.isFinite(details.resaleFloor) && details.resaleFloor > 0 ? details.resaleFloor : null,
     colors: Array.isArray(details.colors) ? details.colors.slice(0,80) : [],
+    colorOptions: (Array.isArray(details.colorOptions)?details.colorOptions:[]).slice(0,80).filter(row=>row&&details.colors?.includes(row.name)).map(row=>({name:clean(row.name,100),image:imageUrls([row.image])[0]||''})),
     sizes: sortSizes(Array.isArray(details.sizes) ? details.sizes.slice(0,80) : []),
     quality: details.quality || null,
     description: clean(details.description,6000), visibleText: clean(details.visibleText,24000),

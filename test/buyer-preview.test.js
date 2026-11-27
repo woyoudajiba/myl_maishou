@@ -33,7 +33,7 @@ test('供应商对照把来源链接完整图集作为缩略图返回，压缩�
 });
 
 test('候选商品图集通过配对浏览器打开受信任商品页，固定槽位避免重复排队',async()=>{
-  const task=fixture(),commands=[];
+  const task=fixture(),commands=[];task.automation.checkpoints.supplierComparison.result.items[0].visualComparison.score=92;
   const workflow={task:()=>task,patchAutomation:async(_id,patch)=>{task.automation={...task.automation,...patch};}};
   const bridge={snapshot:()=>({browserCommands:commands}),enqueueBuyerBrowser:async input=>{commands.push({id:'gallery-command',status:'queued',...input});return commands.at(-1);}};
   const queued=await queueBuyerCandidateGallery({workflow,bridge,task,index:0});
@@ -42,4 +42,13 @@ test('候选商品图集通过配对浏览器打开受信任商品页，固定�
   await assert.rejects(()=>queueBuyerCandidateGallery({workflow,bridge,task,index:1}),/候选商品链接无效/);
   const slot=gallerySlot(0,candidate.detailUrl);task.automation.checkpoints[slot]={commandId:'gallery-command',result:{images:['https://cdn.17qcc.com/source-1.jpg','https://cdn.17qcc.com/source-2.jpg']}};
   assert.deepEqual(await queueBuyerCandidateGallery({workflow,bridge,task,index:0}),{state:'ready',total:2});
+});
+
+test('放大淘宝参考图沿用预览中的来源和供应商顺序，不错取另一张图片',async()=>{
+ const {fullComparisonImage}=require('../desktop/buyer-preview'),source='https://cdn.17qcc.com/zoom-source.jpg',detail='https://cdn.17qcc.com/zoom-detail.jpg',supplier='https://imgcdn.wsy.com/zoom-supplier.jpg';
+ const task=fixture({primaryImageUrl:source,images:[source,detail]});task.automation.supplierDetails={images:[supplier,detail]};
+ const seen=[],args={task,workflow:{image:async()=>Buffer.from('main')},downloadCandidate:async url=>{seen.push(url);return{dataUrl:'data:image/jpeg;base64,'+url};},side:'source',imageIndex:1};
+ await fullComparisonImage({...args,kind:'taobao'});await fullComparisonImage({...args,kind:'taobao',imageIndex:2});await fullComparisonImage(args);
+ assert.deepEqual(seen,[supplier,detail,detail]);
+ await assert.rejects(()=>fullComparisonImage({...args,kind:'taobao',imageIndex:3}),/已变化/);
 });

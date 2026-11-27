@@ -58,7 +58,7 @@ test('实际 Electron：TDL 登录、模型管理、图片比对、人工纠正�
         globalThis.testModelCalls++;
         const content = JSON.parse(options.body).messages[1].content;
         const ids = content.filter(part => part.type === 'text' && part.text.startsWith('候选编号：')).map(part => part.text.slice(5));
-        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ results: ids.map(id => ({ id, verdict: 'likely_same', score: 90,
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ results: ids.map(id => ({ id, verdict: 'likely_same', score: 92,
           matches: ['领口一致', '口袋位置一致'], differences: [], uncertainties: [] })) }) } }] }), { headers: { 'content-type': 'application/json' } });
       };
     }, image);
@@ -140,7 +140,7 @@ test('实际 Electron：TDL 登录、模型管理、图片比对、人工纠正�
     await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(1160,820));
     await job.locator('.review-next').click();
     await page.waitForSelector('#reviewDialog[open]');
-    assert.match(await page.locator('.review-score').textContent(), /模型匹配分：90\/100/);
+    assert.match(await page.locator('.review-score').textContent(), /模型匹配分：92\/100/);
     assert.equal(await page.locator('#humanScore').isVisible(), false, '普通审核无需填写分数');
     await page.locator('#reviewNote').fill('袖型不同，本条模型误判');
     await page.waitForTimeout(1200);
@@ -200,7 +200,7 @@ test('实际 Electron：TDL 登录、模型管理、图片比对、人工纠正�
     await job.locator('.export-job').waitFor({state:'visible'});
     assert.match(await job.textContent(), /同款详情 · 供应商详情商品/);
     assert.equal(await job.locator('.product-detail-gallery img').count(),3);
-    await job.locator('.review-mode').selectOption('direct');
+    await job.locator('.record-review-settings').evaluate(node=>{node.open=true;});await job.locator('.review-mode').selectOption('direct');
     await page.waitForFunction(()=>document.getElementById('jobs').textContent.includes('模型建议仍为暂定结论'));
     assert.equal((await job.textContent()).includes('有效结论'),false);
     await page.reload();await page.locator('#navWork').click();
@@ -212,7 +212,7 @@ test('实际 Electron：TDL 登录、模型管理、图片比对、人工纠正�
     assert.match(await job.textContent(),/人工纠正：明显不同/);
     const saved=(await page.evaluate(()=>window.desktop.snapshot())).jobs.find(j=>j.id===id);
     assert.equal(saved.items[0].finalVerdict,'different');
-    assert.equal(saved.items[0].visualComparison.score,90);
+    assert.equal(saved.items[0].visualComparison.score,92);
     assert.equal(saved.items[1].finalVerdict,'likely_same');
     assert.equal(saved.items[1].humanReview.score,undefined);
     assert.deepEqual(saved.items[1].platformTags,['新品','闪电发货']);
@@ -266,7 +266,7 @@ test('实际 Electron：TDL 登录、模型管理、图片比对、人工纠正�
     await page.locator('#refresh').click();
     const cockpit=page.locator(`article[data-job="${id2}"]`);
     await cockpit.locator('.review-next').waitFor();
-    await cockpit.locator('.job-results summary').click();
+    await cockpit.locator('.job-results > summary').click();
     assert.equal(await cockpit.locator('.review-filter').inputValue(),'recommended');
     assert.equal(await cockpit.locator('.result-row').count(),3);
     assert.match(await cockpit.textContent(),/17 网/);
@@ -282,14 +282,14 @@ test('实际 Electron：TDL 登录、模型管理、图片比对、人工纠正�
     await page.locator('.cannot-decide').click();
     await page.waitForSelector('#reviewDialog',{state:'hidden'});
     await cockpit.locator('.review-filter').selectOption('retry');
-    await cockpit.locator('.retry-job').waitFor();
-    await cockpit.locator('.retry-job').click();
+    await cockpit.locator('.retry-job').first().waitFor();
+    await cockpit.locator('.retry-job').first().click();
     const twice=await waitJob(id2,j=>j.status==='partial'&&j.manualRetryRounds===1&&j.autoRetryCount===3);
     assert.equal(twice.retryCount,7,'手动启动1次后，另有3次自动重试');
     assert.equal(twice.items[2].humanReview.verdict,'uncertain','自动重试保留人工结论');
     await app.evaluate(()=>{globalThis.retryFixture=false;});
     await page.locator('#refresh').click();
-    await cockpit.locator('.retry-job').click();
+    await cockpit.locator('.retry-job').first().click();
     await waitJob(id2,j=>j.status==='complete');
     await page.locator('#refresh').click();
     await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(800,700));

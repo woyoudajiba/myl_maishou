@@ -1,4 +1,5 @@
 const crypto=require('node:crypto');
+const {materialKey}=require('./buyer-evidence');
 const text=value=>String(value??'').trim();
 const norm=value=>text(value).normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]/gu,'');
 const core=value=>norm(value).replace(/^(?:gz|qz|cs|jx)/,'').replace(/(?:旗舰店|专营店|专卖店|服饰店|服装店|批发店|有限公司|服饰|服装|档口|店铺|店)$/,'');
@@ -16,7 +17,7 @@ function supplierRows(value){
 }
 function mappingSource(task){
   const a=task.automation||{},details=a.supplierDetails||{},facts=a.facts||{};
-  const names=[facts.supplierName,details.shopName,a.supplier?.shopName,task.supplierName,task.origin?.supplierName].map(text).filter(Boolean);
+  const names=[facts.supplierName,details.shopName,a.supplier?.shopName,...(a.supplierChangeRevision?[]:[task.supplierName,task.origin?.supplierName])].map(text).filter(Boolean);
   const document=[...names,details.boothName,details.title,details.description,details.visibleText,...(details.attributes||[])].filter(Boolean).join('\n');
   // The merchant header precedes the product and recommendation sections.
   // This also recovers old captures whose shopName contains the booth address.
@@ -41,6 +42,17 @@ function supplierSearchTerms(task){
   const {names}=mappingSource(task),values=[];
   for(const name of names){values.push(name);const match=name.match(/^(.{2,20}?)(?:\d|[A-Z]\d)/i);if(match)values.push(match[1]);}
   return[...new Set(values.map(text).filter(value=>value.length>=2))].slice(0,6);
+}
+function supplierMappingSignature(task){
+  const a=task.automation||{},details=a.supplierDetails||{},facts=a.facts||{};
+  return crypto.createHash('sha256').update(JSON.stringify([task.id,task.sourceUrl,a.supplier?.platform,a.supplier?.detailUrl,details.url,details.shopName,details.boothName,facts.supplierName,facts.articleNo])).digest('hex');
+}
+function supplierOptionPage(rows,task,{query='',offset=0}={}){
+  if(typeof query!=='string'||query.length>200||!Number.isInteger(offset)||offset<0)throw new Error('供应商搜索条件无效');
+  const terms=query.trim().split(/\s+/).map(norm).filter(Boolean),all=rankSuppliers(supplierRows(rows),task,rows.length);
+  const filtered=terms.length?all.filter(row=>terms.every(term=>norm([row.supplierName,row.supplierAb,row.storeHouse].join(' ')).includes(term))):all;
+  const size=24,start=Math.min(Math.floor(offset/size)*size,Math.max(0,Math.floor((filtered.length-1)/size)*size));
+  return{rows:filtered.slice(start,start+size),total:filtered.length,offset:start,pageSize:size,catalogCount:all.length,sourceSignature:supplierMappingSignature(task)};
 }
 function resolveSupplier(selection,candidates,task){
   const source=mappingSource(task),exact=candidates.filter(row=>source.names.some(name=>norm(name)===norm(row.supplierName)));
@@ -69,7 +81,7 @@ function normalizeMapping(mapping,catalog,controls){
   const canonical=(rows,value)=>{const same=rows.filter(row=>norm(row.label)===norm(value)||norm(row.value)===norm(value));const labels=[...new Set(same.map(row=>text(row.label)))];return labels.length===1?labels[0]:value;};
   const output={...mapping,extendedAttributes:{...(mapping.extendedAttributes||{})}};
   output.sizeType=({international_code:'国际码',universal_code:'通用码',numerical_code:'数值码'})[text(mapping.sizeType)]||mapping.sizeType;
-  const fields={storeHouse:'warehouse_infos',pallet:'pallet_infos',industry:'industry',season:'season',technology:'technology_infos',style:'product_style'};
+  const fields={storeHouse:'warehouse_infos',company:'company',pallet:'pallet_infos',industry:'industry',season:'season',technology:'technology_infos',style:'product_style'};
   for(const [key,type]of Object.entries(fields))if(mapping[key]!=null)output[key]=canonical(catalog.dictionaries.filter(row=>row.dictType===type),Array.isArray(mapping[key])?mapping[key].length===1?mapping[key][0]:mapping[key].length===0?'':mapping[key]:mapping[key]);
   if(mapping.ageState!=null)output.ageState=(Array.isArray(mapping.ageState)?mapping.ageState:[mapping.ageState]).map(value=>canonical(catalog.dictionaries.filter(row=>row.dictType==='ages'),value));
   for(const [key,rule]of Object.entries(controls||{})){
@@ -81,4 +93,28 @@ function normalizeMapping(mapping,catalog,controls){
   }
   return output;
 }
-module.exports={supplierRows,rankSuppliers,supplierSearchTerms,mappingSource,resolveSupplier,mappingControls,normalizeMapping};
+function completeLining(mapping,facts,details,rules,locked={}){
+  const attributes={...mapping.extendedAttributes},notes=(mapping.liningDefaults||[]).filter(row=>!Object.hasOwn(locked,row.field)&&JSON.stringify(attributes[row.field])===JSON.stringify(row.value));
+  const source=[...(details?.attributes||[]),...text(details?.visibleText).split(/[\n\r]/)].map(text)
+    .find(row=>/^(?:里料材质|里料成分|内里材质|内衬材质|里料)\s*[:：]/.test(row));
+  const explicit=source?.replace(/^[^:：]+[:：]\s*/,''),percent=explicit?.match(/(\d+(?:\.\d+)?)\s*[%％]/);
+  const materials=(facts?.materials||[]).filter(row=>text(row.name)&&Number.isFinite(row.rate)).sort((a,b)=>b.rate-a.rate);
+  const material=explicit?.replace(/\d+(?:\.\d+)?\s*[%％]/g,'').trim()||materials[0]?.name;
+  if(!material)return{...mapping,extendedAttributes:attributes,liningDefaults:notes};
+  const canonical=value=>norm(materialKey(value)).replace(/涤纶/g,'聚酯纤维').replace(/粘纤|人造棉/g,'粘胶纤维');
+  for(const [name,rule]of Object.entries(rules||{})){
+    if(!/^(?:里料|内里|内衬)(?:材质|成分)/.test(name)||Object.hasOwn(locked,name))continue;
+    if(attributes[name]!==undefined&&attributes[name]!==''&&(!Array.isArray(attributes[name])||attributes[name].length))continue;
+    const rate=/含量|比例/.test(name),value=rate?(percent?percent[1]:'100'):material;
+    const options=(rule.option||[]).map(o=>typeof o==='string'?{value:o,label:o}:{value:String(o.value??o.label??''),label:String(o.label??o.value??'')});
+    const rateMatches=label=>{const nums=label.match(/\d+(?:\.\d+)?/g)?.map(Number)||[],n=Number(value);return nums.length===1?(/以上|不低于|≥/.test(label)?n>=nums[0]:/以下|不超过|≤/.test(label)?n<=nums[0]:n===nums[0]):nums.length===2?n>=nums[0]&&n<=nums[1]:false;};
+    const exact=options.filter(o=>[o.label,o.value].some(v=>norm(v.replace(/[%％]/g,''))===norm(value)));
+    const matched=rate?(exact.length?exact:options.filter(o=>rateMatches(o.label))):options.filter(o=>[o.label,o.value].some(v=>canonical(v)===canonical(value)));
+    if(options.length&&matched.length!==1)continue;
+    const chosen=options.length?matched[0].value:rate?value+'%':value;
+    attributes[name]=['multi_select','material_select','checkbox'].includes(rule.type)?[chosen]:chosen;
+    notes.push({field:name,value:attributes[name],method:explicit?'supplier_lining':'dominant_material_default',reason:explicit?'供应商里料原文：'+source:'按默认规则采用主成分最高的材质，里料含量100%，可在互拓修改'});
+  }
+  return{...mapping,extendedAttributes:attributes,liningDefaults:notes};
+}
+module.exports={supplierRows,rankSuppliers,supplierSearchTerms,supplierMappingSignature,supplierOptionPage,mappingSource,resolveSupplier,mappingControls,normalizeMapping,completeLining};

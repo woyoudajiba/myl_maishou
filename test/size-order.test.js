@@ -1,5 +1,5 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const {sortSizes,sizeKey}=require('../desktop/size-order');
+const {sortSizes,sizeKey,intersectSizes,submissionSizes}=require('../desktop/size-order');
 const {mergeStructuredSupplierFacts,validateSupplierFacts,manualSupplierFacts,buildPayload}=require('../desktop/buyer-evidence');
 
 test('国际码从XXS到大码排序，别名去重且不改动输入，未知规格保留原有顺序',()=>{
@@ -8,6 +8,31 @@ test('国际码从XXS到大码排序，别名去重且不改动输入，未知�
   assert.deepEqual(sortSizes(values),['2XS','XS','S','M','L','XL','2XL','3XL','4XL','5XL','均码','170/88A','160/84A']);
   assert.deepEqual(values,original);assert.equal(sizeKey('XXS（2XS）'),'XXS');assert.equal(sizeKey('2XS'),'XXS');
   assert.deepEqual(sortSizes(['4XL','XXS(2XS)','XS','L','M','XL','S','2XL','3XL']),['XXS(2XS)','XS','S','M','L','XL','2XL','3XL','4XL']);
+});
+
+test('淘宝断码时只补共同尺码之间、档口可供且字典匹配的尺码',()=>{
+  const supplier=['XS','S','M','L','XL','XXL','3XL','均码'];
+  const dictionary=['XS','S','M','L','XL','2XL','3XL','均码']
+    .map(label=>({dictType:'international_code',label,value:label}));
+  const plan=marketplace=>submissionSizes(intersectSizes(supplier,marketplace),'国际码',dictionary);
+
+  assert.deepEqual(plan(['s','xl','2xl']),{
+    sizes:['S','M','L','XL','2XL'],supplementedSizes:['M','L'],missingDictionarySizes:[]
+  });
+  assert.deepEqual(plan(['S','M','L','XL','2XL']).supplementedSizes,[]);
+  assert.deepEqual(plan(['XL','2XL']).sizes,['XL','2XL']);
+  assert.deepEqual(plan(['XL']).sizes,['XL']);
+  assert.deepEqual(plan(['4XL']).sizes,[]);
+  assert.deepEqual(plan([]).sizes,[]);
+
+  const missingL=submissionSizes(intersectSizes(supplier,['S','XL','2XL']),'国际码',dictionary.filter(row=>row.label!=='L'));
+  assert.deepEqual(missingL,{sizes:['S','M','XL','2XL'],supplementedSizes:['M'],missingDictionarySizes:[]});
+  const supplierWithoutM=supplier.filter(size=>size!=='M');
+  const unavailableM=submissionSizes(intersectSizes(supplierWithoutM,['S','XL','2XL']),'国际码',dictionary);
+  assert.deepEqual(unavailableM,{sizes:['S','L','XL','2XL'],supplementedSizes:['L'],missingDictionarySizes:[]});
+  const numeric=['26','30','29','28','27','31'].map(label=>({dictType:'numerical_code',label,value:label}));
+  const numericPlan=submissionSizes(intersectSizes(numeric.map(row=>row.label),['27','30']),'数值码',numeric);
+  assert.deepEqual(numericPlan,{sizes:['27','28','29','30'],supplementedSizes:['28','29'],missingDictionarySizes:[]});
 });
 
 test('页面/模型/人工尺码落库前排序，原始尺码证据保留，XXS范围可验证',()=>{

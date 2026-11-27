@@ -28,6 +28,51 @@ test('直接保存先写检查点，失败阻止POST；网络或业务失败重�
  await assert.rejects(()=>restored.submitProduct({...attempt,productNo:'wrong'},{priorSubmission:journal}),/编码不一致/);
 });
 
+test('网关确认未转发时重试使用同一保存请求，回读后才完成原任务', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'direct-pending-retry-'));
+  const workflow = new BuyerWorkflow({ dataDir: dir });
+  await workflow.load();
+  const { id } = await workflow.create({ sourceType: 'taobao', sourceUrl: payload.suitPicInfo[0].suitPic });
+  const { ErpClient } = await import('../desktop/erp/client.mjs');
+  const { prepareProductAttempt } = await import('../desktop/erp/contract.mjs');
+  const { createBuyerProviders } = require('../desktop/buyer-providers');
+  const attempt = prepareProductAttempt(payload);
+  const bodies = [];
+  const client = new ErpClient(config, { fetchImpl: async (url, options) => {
+    if (url.endsWith('/product-addition/add')) {
+      assert.equal(workflow.task(id).automation.productSubmission.state, 'submitting');
+      bodies.push(options.body);
+      if (bodies.length === 1) return Response.json({ code: 'ERP_UNAVAILABLE' }, {
+        status: 503, headers: { 'X-Erp-Request-Forwarded': 'false' }
+      });
+      return response(0);
+    }
+    if (url.endsWith('/pool-product/page')) return response({ list: [product], total: 1 });
+    return response(product);
+  } });
+  const providers = createBuyerProviders({ workflow, settings: { erp: async () => client }, bridge: {}, model: () => null });
+  const engine = new BuyerEngine({ workflow, providers });
+  engine.kick = () => {};
+  t.after(async () => { await engine.close(); await fs.rm(dir, { recursive: true, force: true }); });
+  await workflow.patchAutomation(id, { step: 'submit', state: 'queued', enabled: true, productAttempt: attempt });
+  const task = workflow.task(id);
+  await engine.step(task);
+  assert.equal(task.automation.state, 'attention');
+  assert.equal(task.automation.productSubmission.state, 'not_sent');
+  assert.equal(task.automation.step, 'submit');
+
+  await engine.retry(id);
+  assert.equal(task.automation.step, 'submit');
+  await engine.step(task);
+  assert.deepEqual(bodies, [attempt.body, attempt.body]);
+  assert.equal(task.automation.productSubmission.key, attempt.key);
+  assert.equal(task.automation.step, 'verify');
+  await engine.step(task);
+  assert.equal(task.automation.state, 'completed');
+  assert.equal(task.automation.result.productNo, product.productNo);
+  assert.equal(bodies.length, 2);
+});
+
 test('回执缺失、查询失败、多条、身份不同和已上架不算待审核保存成功',async()=>{
  const {ErpClient}=await import('../desktop/erp/client.mjs'),{prepareProductAttempt}=await import('../desktop/erp/contract.mjs');const attempt=prepareProductAttempt(payload);let page={list:[],total:0},detail=product;
  const client=new ErpClient(config,{fetchImpl:async url=>url.endsWith('/page')?response(page):response(detail)});

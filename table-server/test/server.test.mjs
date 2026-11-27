@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { createOnlineTableServer } from '../server.mjs';
 import { startFetchSafeServer } from '../../test/http-fixture.js';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,6 +25,50 @@ async function tableFixture(t, options={}) {
   return {call,origin,headers,base};
 }
 
+test('MCP 提交原子复用链接行，并将缩略图与当前绑定来源关联', async t=>{
+  const {call}=await tableFixture(t);
+  const old = (await call()).body.rows[0];
+  const sourceUrl=old.sourceUrl;
+  const first=randomUUID(),second=randomUUID();
+  const [one,two] = await Promise.all([
+    call('/submit','POST',{taskId:first,sourceUrl:sourceUrl+'&spm=first'}),
+    call('/submit','POST',{taskId:second,sourceUrl})
+  ]);
+  assert.equal(one.response.status,200);
+  assert.equal(two.response.status,200);
+  const bound=one.body.row;
+  assert.equal(bound.id,old.id);
+  assert.equal(two.body.row.taskId,bound.taskId);
+  assert.equal(bound.humanStatus,'approved');
+  assert.equal(bound.title,old.title);
+  assert.equal(bound.articleNo,old.articleNo);
+  assert.equal((await call()).body.table.rowCount,1);
+  const search='?search='+encodeURIComponent(sourceUrl+'&spm=search');
+  const found=(await call('/find'+search)).body;
+  assert.equal(found.row.id,old.id);
+  assert.ok(found.matchFields.includes('sourceUrl'));
+  assert.equal((await call(search)).body.rows[0].id,old.id);
+  const retry=(await call('/submit','POST',{taskId:bound.taskId,sourceUrl})).body.row;
+  assert.equal(retry.version,bound.version);
+
+  const jpeg = '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAA8ACgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAIE/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AnwFMIAAAAAAAAAAAAAAAAAAAAAD/2Q==';
+  const image={jpeg,sourceUrl,taskId:bound.taskId};
+  const target='/thumbnail/'+bound.id;
+  assert.equal((await call(target,'PUT',{...image,taskId:randomUUID()})).response.status,409);
+  assert.equal((await call(target,'PUT',{...image,sourceUrl:'https://item.taobao.com/item.htm?id=98765432'})).response.status,409);
+  assert.equal((await call(target,'PUT',{...image,jpeg:Buffer.alloc(33*1024).toString('base64')})).response.status,400);
+  const thumbnail=await call(target,'PUT',image);
+  assert.equal(thumbnail.response.status,200);
+  assert.equal((await call(target,'PUT',image)).body.row.version,thumbnail.body.row.version);
+  assert.equal((await call()).body.rows[0].thumbnail,undefined);
+  assert.equal((await call('?thumbnails=1')).body.rows[0].thumbnail,'data:image/jpeg;base64,'+image.jpeg);
+  const later=await call('/rows/'+bound.id,'PATCH',{taskId:bound.taskId,ifVersion:thumbnail.body.row.version,
+    patch:{automationState:'completed',sourceTitle:'覆盖标题',erpProductNo:'TEST01'}});
+  assert.equal(later.response.status,200);
+  assert.equal(later.body.row.title,old.title);
+  assert.equal(later.body.row.thumbnailKey,thumbnail.body.row.thumbnailKey);
+});
+
 test('仅当前绑定任务可回填空白供应商货号，不覆盖已有值、来源或确认人',async t=>{
   const {call}=await tableFixture(t);let row=(await call()).body.rows[0];
   row=(await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,patch:{articleNo:'',humanStatus:'approved'}})).body.row;
@@ -34,6 +79,17 @@ test('仅当前绑定任务可回填空白供应商货号，不覆盖已有值�
   const confirmed=row.confirmedBy,source=row.sourceUrl;row=(await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,taskId:own,patch})).body.row;
   assert.equal(row.articleNo,'D2603');assert.equal(row.confirmedBy,confirmed);assert.equal(row.sourceUrl,source);
   const conflict=await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,taskId:own,patch:{supplierArticleNo:'OTHER'}});assert.equal(conflict.response.status,409);assert.equal((await call()).body.rows[0].articleNo,'D2603');
+});
+
+test('返回供应商候选只由原任务按版本重置原货号，已提交或旧值不符时拒绝',async t=>{
+ const {call}=await tableFixture(t);let row=(await call()).body.rows[0];row=(await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,patch:{humanStatus:'approved'}})).body.row;const taskId=crypto.randomUUID();row=(await call(`/claim/${row.id}`,'POST',{taskId})).body.row;
+ const reset={id:crypto.randomUUID(),previousArticleNo:'A1'},patch={supplierArticleNoReset:reset,automationStep:'supplier_compare',automationState:'attention'};
+ assert.equal((await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,taskId:crypto.randomUUID(),patch})).response.status,409);
+ assert.equal((await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,taskId,patch:{...patch,supplierArticleNoReset:{...reset,previousArticleNo:'WRONG'}}})).response.status,409);
+ assert.equal((await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,taskId,patch:{...patch,automationStep:'mapping'}})).response.status,409);
+ const done=await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,taskId,patch});assert.equal(done.response.status,200);const next=done.body.row;assert.equal(next.articleNo,'');assert.equal(next.sourceUrl,row.sourceUrl);assert.equal(next.taskId,taskId);assert.equal(next.confirmedBy,row.confirmedBy);
+ row=(await call(`/rows/${row.id}`,'PATCH',{ifVersion:next.version,taskId,patch:{supplierArticleNo:'NEW2'}})).body.row;assert.equal(row.articleNo,'NEW2');row=(await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,taskId,patch:{erpProductNo:'EXISTS'}})).body.row;
+ assert.equal((await call(`/rows/${row.id}`,'PATCH',{ifVersion:row.version,taskId,patch:{...patch,supplierArticleNoReset:{...reset,previousArticleNo:'NEW2'}}})).response.status,409);
 });
 
 test('任务确认人来自认证身份，后续编辑/领取/任务回写不能覆盖，取消后重确认记录新用户',async t=>{

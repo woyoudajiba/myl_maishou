@@ -22,6 +22,10 @@ Request concurrency is limited to 8 in-flight requests per account, with no shar
 
 ## Install or update
 
+商品填写记忆通过 `GET /agent-memory/me` 读取当前 TDL 账号的规则，通过 `POST /agent-memory/me` 同步按条目版本提交的修改。SQLite 默认保存为 `USAGE_FILE` 所在目录的 `agent-memory.sqlite`，可用 `AGENT_MEMORY_FILE` 指定数据路径。规则内容使用 AES-256-GCM 加密，密钥从服务端 `AGENT_MEMORY_KEY` 派生，未单独配置时从 `ERP_MAPPING_KEY` 派生。升级及恢复备份需要沿用同一密钥。服务端运行时需支持内置 `node:sqlite`，例如 Node.js 22.22 或 24。
+
+部署时将 `server.js`、`agent-memory-store.js` 和 `agent-memory-contract.js` 放在同一后端目录。
+
 1. Copy this service directory to `/home/wsf/productC/backend` and copy `site/` into `/home/wsf/productC/site/`, preserving its `maishou/admin/` and `maishou/table/` subdirectories.
 2. Create `/home/wsf/productC/model-provider.env` with only the server-side ViaAPI key and set owner `deploy:deploy`, mode `0600`.
 3. Install `deploy/maishou.service` as `/etc/systemd/system/maishou.service` and `deploy/maishou-location.conf` as `/etc/nginx/maishou-location.conf`.

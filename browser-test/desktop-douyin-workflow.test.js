@@ -60,7 +60,7 @@ test('下载首图命令进入配对扩展，自动调用四个平台搜图但�
 test('人工确认后扩展在同一浏览器会话采集当前商品详情并回传桌面任务', {timeout:35000}, async t=>{
   const dataDir=fs.mkdtempSync(path.join(os.tmpdir(),'product-details-browser-'));let bridge;
   bridge=createDesktopBridge({dataDir,port:0,canProcess:()=>true,processJob:async(job,update)=>{
-    const items=job.items.map(item=>({...item,imageSimilaritySource:'qwen_multimodal_v1',imageSimilarityStatus:'compared',imageSimilarity:.91,visualComparison:{id:'candidate_1',verdict:'likely_same',score:91,matches:['领口一致','口袋位置一致'],differences:[],uncertainties:[]}}));
+    const items=job.items.map(item=>({...item,imageSimilaritySource:'qwen_multimodal_v1',imageSimilarityStatus:'compared',imageSimilarity:.92,visualComparison:{id:'candidate_1',verdict:'likely_same',score:92,matches:['领口一致','口袋位置一致'],differences:[],uncertainties:[]}}));
     await update({items,status:'complete',completed:items.length,compared:items.length,progress:100});
   }});
   t.after(async()=>{await bridge?.close();fs.rmSync(dataDir,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
@@ -68,7 +68,7 @@ test('人工确认后扩展在同一浏览器会话采集当前商品详情并�
   const jobId=await submitJob(bridge,local,item);
   for(let i=0;i<100&&bridge.snapshot().jobs[0].status!=='complete';i++)await new Promise(r=>setTimeout(r,10));
   await assert.rejects(bridge.enqueueDetails(jobId,0),/确认该商品为疑似同款/);
-  const {context,worker}=await launch(t,`http://127.0.0.1:${local.port}`,local.token);
+  const {context,worker,page}=await launch(t,`http://127.0.0.1:${local.port}`,local.token);
   const detailPage=await context.newPage();await detailPage.goto('https://www.17qcc.com/item/123.html');
   const tab=await worker.evaluate(async()=>({...(await chrome.tabs.query({url:'https://www.17qcc.com/item/123.html'}))[0]}));
   assert.ok(tab.id);
@@ -77,7 +77,7 @@ test('人工确认后扩展在同一浏览器会话采集当前商品详情并�
   await bridge.reviewItem(jobId,0,{verdict:'likely_same',score:97,note:'人工核对确认为同款'},review.signature(original));
   const command=await bridge.enqueueDetails(jobId,0);
   assert.equal((await bridge.enqueueDetails(jobId,0)).id,command.id);
-  await worker.evaluate(()=>chrome.runtime.sendMessage({type:'PROCESS_DESKTOP_BROWSER_WORKFLOW'}));
+  await page.evaluate(()=>chrome.runtime.sendMessage({type:'PROCESS_DESKTOP_BROWSER_WORKFLOW'}));
   for(let i=0;i<100&&!bridge.snapshot().jobs[0].items[0].productDetails;i++)await new Promise(r=>setTimeout(r,100));
   const saved=bridge.snapshot().jobs[0].items[0].productDetails;
   assert.ok(saved,`详情未写回：${bridge.snapshot().browserCommands.at(-1)?.error}`);

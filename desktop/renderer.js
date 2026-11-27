@@ -3,12 +3,13 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&a
 let snapshot, refreshing = false, rendered = '', catalogRendered = '', platformAccountsRendered = '', previousUser = '';
 const errorText = error => String(error?.message || error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 const comparisonError = message => String(message || '').includes('HTTP 504') ? 'HTTP 504：模型网关等待上游超时，本批未取得结果；可逐张重试' : String(message || '');
+const candidateVisible=item=>typeof item.candidateBlockedReason==='string'?!item.candidateBlockedReason:FindCandidatePolicy.visible(item,snapshot?.buyerSettings?.candidateFilters);
 const notify = text => { $('notice').textContent = text; $('notice').hidden = !text; };
 function showPage(value) {
   if(value==='drafts'&&$('navDrafts').hidden)value='buyer';
   const page = ['work','settings','updates', 'help', 'douyin', 'buyer','drafts'].includes(value) ? value : value ? 'settings' : 'work';
   sessionStorage.setItem('product-comparison-view',page);
-  for (const [key, label] of [['work', '识别记录'], ['buyer', '买手工作台'], ['drafts','互拓草稿箱'], ['douyin', '抖音主图'], ['settings', '设置'], ['updates', '软件更新'], ['help', '使用说明']]) {
+  for (const [key, label] of [['work', '比对记录'], ['buyer', '买手工作台'], ['drafts','互拓草稿箱'], ['douyin', '抖音主图'], ['settings', '设置'], ['updates', '软件更新'], ['help', '使用说明']]) {
     $(key + 'Page').hidden = page !== key;
     const nav = $('nav' + key[0].toUpperCase() + key.slice(1));
     nav.classList.toggle('active', page === key);
@@ -16,6 +17,8 @@ function showPage(value) {
     if (page === key) $('pageCrumb').textContent = `工作空间 / ${label}`;
   }
   window.scrollTo(0, 0);
+  window.BuyerMemoryUI.setVisible(page === 'settings');
+  window.ReviewProductNav?.setPage(page);
 }
 window.openBuyerComparisonJob = async (jobId, itemIndex = null) => {
   if (!/^[\da-f-]{36}$/i.test(String(jobId || ''))) throw new Error('没有可打开的供应商比对记录');
@@ -26,21 +29,24 @@ window.openBuyerComparisonJob = async (jobId, itemIndex = null) => {
     const article = [...document.querySelectorAll('#jobs article[data-job]')].find(node => node.dataset.job === jobId);
     if (article) {
       const job = snapshot?.jobs.find(row => row.id === jobId);
-      const ranked = (job?.items || []).map((item,index)=>({item,index})).filter(({item})=>FindReview.comparison(item))
+      const ranked = (job?.items || []).map((item,index)=>({item,index})).filter(({item})=>candidateVisible(item)&&FindReview.comparison(item))
         .sort((a,b)=>FindReview.compare(a.item,b.item)||a.index-b.index);
       const targetIndex = Number.isInteger(itemIndex) && job?.items[itemIndex] ? itemIndex : ranked[0]?.index;
-      filters.set(jobId,'all'); platforms.set(jobId,'all'); if(job)limits.set(jobId,job.items.length); rendered='';
+      filters.set(jobId,'all'); platforms.set(jobId,'all');expanded.add(jobId); if(job)limits.set(jobId,job.items.length); rendered='';
       await refresh();
       const current=[...document.querySelectorAll('#jobs article[data-job]')].find(node=>node.dataset.job===jobId);
       if(!current)continue;
       const details=current.querySelector('.job-results');if(details)details.open=true;
       const target=Number.isInteger(targetIndex)?current.querySelector(`.result-row[data-index="${targetIndex}"]`):null;
-      const focus=target||current;focus.scrollIntoView({behavior:'smooth',block:target?'center':'start'});focus.classList.add('buyer-job-focus');
+      // Anchor the requested batch in the sticky switcher before focusing a row.
+      // Otherwise the newer Taobao batch at page top can remain selected.
+      window.ReviewProductNav?.jump(jobId);
+      const focus=target||current;focus.classList.add('buyer-job-focus');
       setTimeout(()=>focus.classList.remove('buyer-job-focus'),2200);return true;
     }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  throw new Error('本地比对记录暂不可用；请刷新识别与复核页面后重试');
+  throw new Error('本地比对记录暂不可用；请刷新比对记录页面后重试');
 };
 const filters = new Map(), platforms = new Map(), limits = new Map(), expanded = new Set(), retryingJobs = new Set();
 const platformNames = Object.freeze({ wsy: '网商园', zwd: '17 网', qcc: '青创网', e3hui: '衣衫汇', taobao: '淘宝' });
@@ -64,8 +70,75 @@ const taskTime = value => {
   return new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 };
 const collectingDetails = jobId => (snapshot?.browserCommands || []).some(command => command.kind === 'product-details' && command.jobId === jobId && ['queued','claimed'].includes(command.status));
-const canDeleteJob = job => !['queued', 'processing'].includes(job.status) && !retryingJobs.has(job.id) && !collectingDetails(job.id);
+const canDeleteJob = job => !job.deletionBlockedReason&&!['queued', 'processing'].includes(job.status) && !retryingJobs.has(job.id) && !collectingDetails(job.id);
 let deletingJobs = [], deletingUser = '', deletingJobsBusy = false;
+
+function renderBuyerMcp(state) {
+  const select = $('buyerMcpMode');
+  if (!select.disabled) select.value = state?.mode || 'off';
+  $('buyerMcpState').textContent = state?.error || (state?.ready ? (state.mode === 'read' ? '已开启只读访问' : '已开启任务操作') : '未开启');
+  $('copyBuyerMcpCodex').disabled = $('copyBuyerMcpWorkbuddy').disabled = !state?.ready;
+  if (!state) $('buyerMcpMessage').textContent = '';
+}
+$('buyerMcpMode').addEventListener('change', async event=>{
+  const select=event.currentTarget;
+  select.disabled=true;
+  $('buyerMcpMessage').textContent='';
+  try {
+    const result=await window.desktop.setBuyerMcpMode(select.value);
+    renderBuyerMcp(result);
+  } catch(error) {
+    $('buyerMcpMessage').textContent=errorText(error);
+  } finally {
+    select.disabled=false;
+    await refresh();
+  }
+});
+for (const [id,target,name] of [['copyBuyerMcpCodex','codex','Codex'],['copyBuyerMcpWorkbuddy','workbuddy','WorkBuddy']]) {
+  $(id).addEventListener('click', async ()=>{
+    try {
+      await window.desktop.copyBuyerMcpConfig(target);
+      $('buyerMcpMessage').textContent='已复制 '+name+' 配置。';
+    } catch(error) { $('buyerMcpMessage').textContent=errorText(error); }
+  });
+}
+$('viewBuyerMcpGuide').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  const dialog = $('buyerMcpGuideDialog');
+  const content = $('buyerMcpGuideContent');
+  const message = $('buyerMcpGuideMessage');
+  button.disabled = true;
+  message.hidden = true;
+  content.textContent = '正在读取使用说明…';
+  dialog.showModal();
+  try {
+    const html = await window.desktop.readBuyerMcpGuide();
+    if (dialog.open) content.innerHTML = html;
+  } catch (error) {
+    content.textContent = errorText(error);
+  } finally {
+    button.disabled = false;
+  }
+});
+$('closeBuyerMcpGuide').addEventListener('click', () => $('buyerMcpGuideDialog').close());
+$('openBuyerMcpDocs').addEventListener('click', async () => {
+  try {
+    await window.desktop.openBuyerMcpDocs();
+    $('buyerMcpMessage').textContent = '';
+  } catch (error) { $('buyerMcpMessage').textContent = errorText(error); }
+});
+$('buyerMcpGuideContent').addEventListener('click', async event => {
+  const link = event.target.closest('a[href]');
+  if (!link) return;
+  event.preventDefault();
+  const message = $('buyerMcpGuideMessage');
+  message.hidden = true;
+  try { await window.desktop.openBuyerMcpReference(link.href); }
+  catch (error) {
+    message.textContent = errorText(error);
+    message.hidden = false;
+  }
+});
 
 async function refresh() {
   if (refreshing) return;
@@ -75,12 +148,15 @@ async function refresh() {
   $('appVersion').textContent = `本地桌面端 · ${snapshot.version || '版本未知'}`;
   $('loginScreen').hidden = snapshot.authenticated;
   $('appShell').hidden = !snapshot.authenticated;
+  renderBuyerMcp(snapshot.buyerMcp);
+  window.BuyerMemoryUI.render(snapshot.buyerMemory, snapshot.user?.id);
   FindUpdatesUI.render(snapshot);
   FindHelpUI.render(snapshot);
   FindDouyinUI.render(snapshot);
   BuyerAutoUI.render(snapshot);
   window.BuyerDraftUI?.render(snapshot);
   if (!snapshot.authenticated) {
+    window.ReviewProductNav?.render(snapshot);
     if(previousUser)sessionStorage.removeItem('product-comparison-view');
     BuyerUI.render(snapshot);
     if (previousUser) { document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close()); filters.clear(); platforms.clear(); limits.clear(); expanded.clear(); $('jobs').innerHTML = ''; $('modelList').innerHTML = ''; $('platformAccountList').innerHTML = ''; $('buyerTaskList').innerHTML = ''; $('buyerTaskCount').textContent = '0 条'; $('endpoint').value = ''; $('token').value = ''; $('modelForm').reset(); $('apiKey').value = ''; $('platformAccountForm').reset(); $('platformAccountPassword').value = ''; }
@@ -107,8 +183,8 @@ async function refresh() {
   const catalogNext = JSON.stringify(snapshot.catalog);
   if (catalogNext !== catalogRendered) {
     catalogRendered = catalogNext;
-    $('activeModel').innerHTML = snapshot.catalog.models.length ? snapshot.catalog.models.map(model => `<option value="${esc(model.id)}" ${model.id === snapshot.catalog.activeId ? 'selected' : ''}>${esc(model.name)} · ${esc(model.model)}</option>`).join('') : '<option value="">尚未添加模型</option>';
-    $('modelList').innerHTML = snapshot.catalog.models.map(model => `<article class="model-card ${model.id === snapshot.catalog.activeId ? 'selected' : ''}" data-model="${esc(model.id)}"><div class="model-info"><strong>${esc(model.name)}</strong>${model.id === snapshot.catalog.activeId ? '<span class="model-tag">当前使用</span>' : ''}${model.managed ? '<span class="model-tag">后台托管 · 中等推理</span>' : ''}<p>${esc(model.model)}</p>${model.managed ? '<p>后台统一接入 · 密钥不会发送到客户端</p>' : `<p>${esc(model.endpoint)}</p>`}<small class="muted">${model.managed ? '由服务端安全代理' : `${model.hasKey ? 'API Key 已加密保存' : '无需 API Key'} · ${model.jsonMode ? 'JSON 模式' : '兼容模式'} · 并发 ${model.concurrency || 3} 批`}</small></div><div class="model-actions">${model.managed ? '' : `<button class="use-model secondary" ${model.id === snapshot.catalog.activeId ? 'disabled' : ''}>使用</button><button class="test-model secondary">测试连接</button><button class="edit-model secondary">编辑</button><button class="delete-model text-button">删除</button>`}</div></article>`).join('') || '<div class="empty"><h3>添加你的第一个视觉模型</h3><p>填写服务地址与模型 ID，可使用百炼、OpenAI 或其他兼容服务。</p></div>';
+    $('activeModel').innerHTML = snapshot.catalog.models.length ? snapshot.catalog.models.map(model => `<option value="${esc(model.id)}" ${model.id === snapshot.catalog.activeId ? 'selected' : ''} ${model.model==='deepseek-flash'&&String(model.endpoint||'').includes('api.deepseek.com')?'disabled':''}>${esc(model.name)} · ${esc(model.model)}${model.model==='deepseek-flash'&&String(model.endpoint||'').includes('api.deepseek.com')?'（资料备用）':''}</option>`).join('') : '<option value="">尚未添加模型</option>';
+    $('modelList').innerHTML = snapshot.catalog.models.map(model => {const mappingOnly=model.model==='deepseek-flash'&&String(model.endpoint||'').includes('api.deepseek.com');return `<article class="model-card ${model.id === snapshot.catalog.activeId ? 'selected' : ''}" data-model="${esc(model.id)}"><div class="model-info"><strong>${esc(model.name)}</strong>${model.id === snapshot.catalog.activeId ? '<span class="model-tag">当前使用</span>' : ''}${model.managed ? '<span class="model-tag">后台托管 · 中等推理</span>' : ''}${mappingOnly?'<span class="model-tag">互拓资料备用</span>':''}<p>${esc(model.model)}</p>${model.managed ? '<p>后台统一接入 · 密钥不会发送到客户端</p>' : `<p>${esc(model.endpoint)}</p>`}<small class="muted">${model.managed ? '由服务端安全代理' : `${model.hasKey ? 'API Key 已加密保存' : '无需 API Key'} · ${model.jsonMode ? 'JSON 模式' : '兼容模式'} · 并发 ${model.concurrency || 3} 批`}</small></div><div class="model-actions">${model.managed ? '' : `${mappingOnly?'':'<button class="use-model secondary" '+(model.id === snapshot.catalog.activeId ? 'disabled' : '')+'>使用</button>'}<button class="test-model secondary">测试连接</button><button class="edit-model secondary">编辑</button><button class="delete-model text-button">删除</button>`}</div></article>`;}).join('') || '<div class="empty"><h3>添加你的第一个视觉模型</h3><p>填写服务地址与模型 ID，可使用百炼、OpenAI 或其他兼容服务。</p></div>';
   }
   const platformAccountsNext = JSON.stringify(snapshot.platformAccounts || []);
   if (platformAccountsNext !== platformAccountsRendered) {
@@ -116,51 +192,57 @@ async function refresh() {
     $('platformAccountList').innerHTML = (snapshot.platformAccounts || []).map(account => `<article class="platform-account-card ${account.configured ? 'configured' : ''}" data-platform-account="${esc(account.platform)}"><div><strong>${esc(account.name)}</strong><small>${account.configured ? `账号：${esc(maskAccount(account.username))}` : '尚未设置账号'}</small></div><span class="platform-account-status">${account.configured ? '密码已加密保存 · 更新后保留' : '未配置'}</span><div class="platform-account-actions"><button type="button" class="edit-platform-account secondary">${account.configured ? '修改' : '添加'}</button><button type="button" class="delete-platform-account text-button" ${account.configured ? '' : 'disabled'}>删除</button></div></article>`).join('');
   }
   BuyerUI.render(snapshot);
-  const next = JSON.stringify(snapshot.jobs) + JSON.stringify(snapshot.browserCommands || []) + JSON.stringify([...filters]) + JSON.stringify([...platforms]) + JSON.stringify([...limits]) + JSON.stringify([...retryingJobs]);
+  window.ReviewProductNav?.render(snapshot);
+  const next = JSON.stringify(snapshot.jobs)+JSON.stringify(snapshot.buyerSettings?.candidateFilters) + JSON.stringify(snapshot.browserCommands || []) + JSON.stringify([...filters]) + JSON.stringify([...platforms]) + JSON.stringify([...limits]) + JSON.stringify([...retryingJobs]);
   if (next === rendered) return;
   rendered = next;
 
+  const reviewProductPosition=window.ReviewProductNav?.capturePosition();
   $('jobs').innerHTML = snapshot.jobs.length ? [...snapshot.jobs].reverse().map(job => {
-    const compared = job.items.filter(item => FindReview.comparison(item)).length;
-    const failed = job.items.filter(item => !FindReview.comparison(item) && item.imageSimilarityStatus === 'unavailable').length;
-    const notStarted = job.total - compared - failed;
-    const pct = Math.floor(compared * 100 / job.total);
-    const legacy = job.items.some(item => item.visualComparison && !item.imageEvidence);
+    const shownItems=job.items.filter(candidateVisible),hiddenCount=job.filteredCount??job.items.length-shownItems.length;
+    const searchIssues=(job.searchIssues||[]).filter(row=>FindCandidatePolicy.enabledPlatforms([row.platform],snapshot.buyerSettings.candidateFilters).length);
+    const compared = shownItems.filter(item => FindReview.comparison(item)).length;
+    const failed = shownItems.filter(item => !FindReview.comparison(item) && item.imageSimilarityStatus === 'unavailable').length;
+    const notStarted = shownItems.length - compared - failed;
+    const pct = shownItems.length?Math.floor(compared * 100 / shownItems.length):100;
+    const legacy = shownItems.some(item => item.visualComparison && !item.imageEvidence);
     const locked = ['queued', 'processing'].includes(job.status) || retryingJobs.has(job.id);
+    const linked=!!job.buyerTaskId;
     const detailsBusy = collectingDetails(job.id);
     const status = ({ queued: '排队中', processing: '模型比对中', complete: '模型比对完成', partial: '比对已暂停', failed: '失败' })[job.status] || job.status;
     const filter = filters.get(job.id) || 'recommended', platform = platforms.get(job.id) || 'all', limit = limits.get(job.id) || 8;
-    const scoreThreshold = FindReview.exclusionThreshold(job.items);
-    const filtered = job.items.map((item, index) => ({ item, index })).filter(({ item }) => (platform === 'all' || item.platform === platform)
+    const scoreThreshold = FindReview.exclusionThreshold(shownItems);
+    const filtered = job.items.map((item, index) => ({ item, index })).filter(({ item }) => candidateVisible(item)&&(platform === 'all' || item.platform === platform)
       && FindReview.matchesFilter(item, filter, job.reviewMode, scoreThreshold))
       .sort((a, b) => FindReview.compare(a.item, b.item, job.reviewMode) || a.index - b.index);
     const rows = filtered.slice(0, limit).map(({ item, index }) => {
       const human = FindReview.decision(item);
       const stage = item.searchGroup === 'accurate' ? '准确搜' : item.searchGroup === 'similar' ? '相似搜' : item.platform === 'taobao' ? '淘宝套图' : '图片搜款';
-      return `<div class="result-row" data-index="${index}"><button class="view-image text-button" data-index="${index}" aria-label="放大商品图片"><img src="${esc(item.imageEvidence?.sourceUrl || item.imageUrl)}" alt="商品图片" loading="lazy" referrerpolicy="no-referrer"><small>放大查看</small></button><div><strong>${esc(item.platform==='taobao'?(item.title||'淘宝商品'):(item.goodsId || item.title || '未命名商品'))}</strong><span class="result-tags"><span class="source-tag">${esc(platformName(item.platform))}</span><span class="source-tag search-source">${stage}</span></span><span>${esc(item.title || '')} · ${item.price == null ? '价格未知' : `¥${esc(item.price)}`}</span>${item.platform==='taobao'?`<span>销量：${esc(TaobaoSales.label(item))}</span>`:''}<span class="review-state ${human ? 'reviewed' : ''}">${esc(FindReview.status(item, job.reviewMode))}</span>${item.visualComparison ? `<span>模型建议：${esc(FindReview.labels[item.visualComparison.verdict] || "无法判断")}</span>` : ""}${item.visualComparison ? `<span class="match-score">${esc(FindReview.scoreStatus(item, job.reviewMode))}${FindReview.belowThreshold(item, job.items) ? ` · ${FindReview.thresholdText(scoreThreshold)}，已排除` : ''}</span>` : ''}<span>${item.imageEvidence ? `来源 ${esc(item.imageEvidence.sourceWidth)}×${esc(item.imageEvidence.sourceHeight)} · 送模 ${esc(item.imageEvidence.width)}×${esc(item.imageEvidence.height)}` : item.visualComparison ? '旧任务：未记录送模图片，建议用高清图重比' : ''}</span>${item.platformTags?.length ? '<span>'+esc(item.platformTags.join(' · '))+'</span>' : ''}${human?.note ? `<span>审核备注：${esc(human.note)}</span>` : ''}${item.visualComparison ? `<span>吻合：${esc((item.visualComparison.matches || []).join('；') || '无')}<br>差异：${esc((item.visualComparison.differences || []).join('；') || '无')}<br>待核实：${esc((item.visualComparison.uncertainties || []).join('；') || '无')}</span><button class="review-item secondary" data-index="${index}" ${locked ? 'disabled' : ''}>${human ? '查看 / 修改审核' : '人工核对'}</button>` : `<span>${esc(comparisonError(item.imageSimilarityError))}</span>`}</div></div>`;
+      return `<div class="result-row" data-index="${index}"><button class="view-image text-button" data-index="${index}" aria-label="放大商品图片"><img src="${esc(item.imageEvidence?.sourceUrl || item.imageUrl)}" alt="商品图片" loading="lazy" referrerpolicy="no-referrer"><small>放大查看</small></button><div><strong>${esc(item.platform==='taobao'?(item.title||'淘宝商品'):(item.goodsId || item.title || '未命名商品'))}</strong><span class="result-tags"><span class="source-tag">${esc(platformName(item.platform))}</span><span class="source-tag search-source">${stage}</span></span><span>${esc(item.title || '')} · ${item.price == null ? '价格未知' : `¥${esc(item.price)}`}</span>${item.platform==='taobao'?`<span>销量：${esc(TaobaoSales.label(item))}</span>`:''}<span class="review-state ${human ? 'reviewed' : ''}">${esc(FindReview.status(item, job.reviewMode))}</span>${item.visualComparison ? `<span>模型建议：${esc(FindReview.labels[item.visualComparison.verdict] || "无法判断")}</span>` : ""}${item.visualComparison ? `<span class="match-score">${esc(FindReview.scoreStatus(item, job.reviewMode))}${FindReview.belowThreshold(item, job.items) ? ` · ${FindReview.thresholdText(scoreThreshold)}，已排除` : ''}</span>` : ''}<span>${item.imageEvidence ? `来源 ${esc(item.imageEvidence.sourceWidth)}×${esc(item.imageEvidence.sourceHeight)} · 送模 ${esc(item.imageEvidence.width)}×${esc(item.imageEvidence.height)}` : item.visualComparison ? '旧任务：未记录送模图片，建议用高清图重比' : ''}</span>${item.platformTags?.length ? '<span>'+esc(item.platformTags.join(' · '))+'</span>' : ''}${human?.note ? `<span>审核备注：${esc(human.note)}</span>` : ''}${item.visualComparison ? `<details class="record-model-evidence"><summary>查看模型依据</summary><span>吻合：${esc((item.visualComparison.matches || []).join('；') || '无')}<br>差异：${esc((item.visualComparison.differences || []).join('；') || '无')}<br>待核实：${esc((item.visualComparison.uncertainties || []).join('；') || '无')}</span></details><button class="${linked?'open-buyer-record':'review-item'} secondary" data-index="${index}" ${!linked&&locked ? 'disabled' : ''}>${linked?'去处理该商品':human ? '查看 / 修改审核' : '人工核对'}</button>` : `<span>${esc(comparisonError(item.imageSimilarityError))}</span>`}</div></div>`;
     }).join('');
     const counts = job.reviewSummary || FindReview.summary(job.items, job.reviewMode);
-    const priceGroups=FindReview.highSimilarityPriceGroups(job.items.filter(item=>item.platform!=='taobao'));
-    const taobaoItems=job.items.map((item,index)=>({item,index})).filter(({item})=>item.platform==='taobao').sort((a,b)=>FindReview.compareTaobao(a.item,b.item)||a.index-b.index);
-    const taobaoComparison=taobaoItems.length?`<section class="price-comparison-summary taobao-comparison-summary"><h3>淘宝候选 · 85分及以上优先（${taobaoItems.length} 条）</h3><small>人工已确认的同款优先；模型建议为同款或相似款且匹配分达到85分的候选排在前面，同组按销量降序。明确不同款和人工排除项放在后面；销量和价格不作为同款依据。</small><div class="price-comparison-scroll"><table class="price-comparison-table taobao-comparison-table"><thead><tr><th>商品图片</th><th>店铺 / 商品</th><th>销量</th><th>价格</th><th>模型建议 / 人工确认</th></tr></thead><tbody>${taobaoItems.slice(0,limit).map(({item,index})=>`<tr data-taobao-index="${index}"><td><button type="button" class="view-image text-button" data-index="${index}"><img src="${esc(item.imageEvidence?.sourceUrl||item.imageUrl)}" alt="淘宝候选商品图" loading="lazy" referrerpolicy="no-referrer"><small>放大查看</small></button></td><td><strong>${esc(item.shopName||'店铺名未采集')}</strong><small>${esc(item.title||'')}</small></td><td class="taobao-sales">${esc(TaobaoSales.label(item))}</td><td>${item.price==null?'未采集':'¥'+esc(item.price)}</td><td><small>${esc(FindReview.status(item,job.reviewMode))}</small>${item.visualComparison?`<small>${esc(FindReview.labels[item.visualComparison.verdict])} · ${esc(FindReview.scoreText(FindReview.modelScore(item)))}</small><button type="button" class="secondary review-item" data-index="${index}" ${locked?'disabled':''}>看图人工确认</button>`:'<small>等待模型对比</small>'}<button type="button" class="secondary open-product-detail" data-index="${index}">打开淘宝商品链接</button></td></tr>`).join('')}</tbody></table></div>${taobaoItems.length>limit?'<button type="button" class="secondary show-more">再显示 8 条淘宝候选</button>':''}</section>`:'';
+    const priceGroups=FindReview.highSimilarityPriceGroups(shownItems.filter(item=>item.platform!=='taobao'));
+    const taobaoItems=job.items.map((item,index)=>({item,index})).filter(({item})=>item.platform==='taobao'&&candidateVisible(item)).sort((a,b)=>FindReview.compareTaobao(a.item,b.item)||a.index-b.index);
+    const taobaoComparison=taobaoItems.length?`<section class="price-comparison-summary taobao-comparison-summary"><h3>淘宝候选 · 85分及以上优先（${taobaoItems.length} 条）</h3><small>人工已确认的同款优先；模型建议为同款或相似款且匹配分达到85分的候选排在前面，同组按销量降序。明确不同款和人工排除项放在后面；销量和价格不作为同款依据。</small><div class="price-comparison-scroll"><table class="price-comparison-table taobao-comparison-table"><thead><tr><th>商品图片</th><th>店铺 / 商品</th><th>销量</th><th>价格</th><th>模型建议 / 人工确认</th></tr></thead><tbody>${taobaoItems.slice(0,limit).map(({item,index})=>`<tr data-taobao-index="${index}"><td><button type="button" class="view-image text-button" data-index="${index}"><img src="${esc(item.imageEvidence?.sourceUrl||item.imageUrl)}" alt="淘宝候选商品图" loading="lazy" referrerpolicy="no-referrer"><small>放大查看</small></button></td><td><strong>${esc(item.shopName||'店铺名未采集')}</strong><small>${esc(item.title||'')}</small></td><td class="taobao-sales">${esc(TaobaoSales.label(item))}</td><td>${item.price==null?'未采集':'¥'+esc(item.price)}</td><td><small>${esc(FindReview.status(item,job.reviewMode))}</small>${item.visualComparison?`<small>${esc(FindReview.labels[item.visualComparison.verdict])} · ${esc(FindReview.scoreText(FindReview.modelScore(item)))}</small><button type="button" class="secondary ${linked?'open-buyer-record':'review-item'}" data-index="${index}" ${!linked&&locked?'disabled':''}>${linked?'去处理套图来源':'看图人工确认'}</button>`:'<small>等待模型对比</small>'}<button type="button" class="secondary open-product-detail" data-index="${index}">打开淘宝商品链接</button></td></tr>`).join('')}</tbody></table></div>${taobaoItems.length>limit?'<button type="button" class="secondary show-more">再显示 8 条淘宝候选</button>':''}</section>`:'';
     const priceComparison=priceGroups.length?`<section class="price-comparison-summary"><h3>高相似候选价格参考（${priceGroups[0].items.length} 条）</h3><small>本批匹配分 ≥ 90 且模型建议为同款或相似款的候选，按候选列表价升序排列；货号可能不同。价格不是详情供货价，模型建议仍待人工核对，不代表已确认同款。</small><div class="price-comparison-scroll"><table class="price-comparison-table"><thead><tr><th>货号</th><th>平台 / 商品</th><th>候选列表价</th><th>模型建议 / 链接</th></tr></thead><tbody>${priceGroups.map(group=>group.items.map(row=>{const index=job.items.indexOf(row.item);return`<tr><td>${esc(row.item.goodsId||'货号未采集')}</td><td><strong>${esc(platformName(row.item.platform))}</strong><small>${esc(row.item.shopName||'店铺名待采集')}</small><small>${esc(row.item.title||'')}</small></td><td><strong>¥${esc(row.price)}</strong></td><td><small>${esc(FindReview.labels[row.item.visualComparison?.verdict]||'无法判断')} · ${esc(row.score)}/100 · ${esc(FindReview.status(row.item,job.reviewMode))}</small><button type="button" class="secondary open-product-detail" data-index="${index}">打开${esc(platformName(row.item.platform))}商品链接</button></td></tr>`;}).join('')).join('')}</tbody></table></div></section>`:'';
-    const platformRows = platformSearchRows(job);
+    const platformRows = platformSearchRows(job).filter(row=>FindCandidatePolicy.enabledPlatforms([row.platform],snapshot.buyerSettings.candidateFilters).length);
     const platformSummary = platformRows.map(row => {
       const groups = row.groups.length ? ` · ${row.groups.map(group => `${group.type === 'accurate' ? '准确' : '相似'}搜${group.phase==='failed'?'失败':`报告 ${group.reportedTotal == null ? '未知' : group.reportedTotal} / 返回 ${group.receivedCount}`}`).join('，')}` : '';
       const reported = row.reported == null ? '报告总数未知' : `${row.platform==='zwd'&&row.groups.length>1?'两组报告合计':'报告总数'} ${row.reported}${row.platform==='zwd'&&row.groups.length>1?'（可能重复）':''}`;
       return `<div class="platform-search-row"><strong>${esc(platformName(row.platform))}</strong><span class="platform-search-phase ${row.phase}">${esc(platformPhases[row.phase] || (row.legacy ? '历史任务未保存统计' : '未收到完成记录'))}</span><span>${row.received===null?'返回数量未保存':`本次收到 ${esc(row.received)} 条候选`}${row.accepted===null?'':` · 可用 ${esc(row.accepted)} 条`} · 本批候选 ${row.submitted} 条 · ${esc(reported)}${esc(groups)}${row.message&&['failed','partial','manual_required'].includes(row.phase)?`<small class="platform-search-reason">${esc(row.message)}</small>`:''}</span></div>`;
     }).join('');
-    const stageName = counts.pending ? 'review' : failed + notStarted ? 'retry' : job.searchIssues?.length ? 'platform' : 'export';
+    const stageName = counts.pending ? 'review' : failed + notStarted ? 'retry' : searchIssues.length ? 'platform' : 'export';
     const isTaobao=taobaoItems.length===job.items.length;
-    const followup = stageName === 'review' ? `<button class="review-next primary-action" ${locked ? 'disabled' : ''}>${isTaobao?'从推荐淘宝候选开始审核':'从最高相似开始审核'}</button><small>${isTaobao?'确认同款后，将作为套图来源继续互拓采集':'确认同款后，将进入供应商资料采集'}</small>`
+    const headerRetry=failed+notStarted>0?`<button type="button" class="retry-job job-header-retry" data-job="${esc(job.id)}" ${locked?'disabled':''} aria-label="重试本批未识别候选（${failed+notStarted}条）" title="只重试本批未识别候选，保留已识别结果和人工审核；恢复3次自动重试额度">${locked?'识别中…':`重试未识别（${failed+notStarted}）`}</button>`:'';
+    const followup = linked ? `<button class="open-buyer-record primary-action">去处理该商品</button><small>人工审核与流程操作在商品工作台完成；此处保留比对证据和重试记录</small>` : stageName === 'review' ? `<button class="review-next primary-action" ${locked ? 'disabled' : ''}>${isTaobao?'从推荐淘宝候选开始审核':'从最高相似开始审核'}</button><small>${isTaobao?'确认同款后，将作为套图来源继续互拓采集':'确认同款后，将进入供应商资料采集'}</small>`
       : stageName === 'retry' ? `<button class="retry-job primary-action" data-job="${esc(job.id)}" ${locked ? 'disabled' : ''}>${locked ? `自动重试中（${job.autoRetryCount || 0}/3）` : '重试未识别候选'}</button><small>每轮最多自动重试 3 次；连续失败后可手动开启新一轮</small>`
       : stageName === 'platform' ? `<button class="platform-problems primary-action" ${locked ? 'disabled' : ''}>查看登录问题</button><small>处理平台登录或验证后，可回到插件重新搜图</small>`
       : `<button class="export-job primary-action" data-job="${esc(job.id)}">导出结果</button><small>本批候选已处理完，可下载完整记录</small>`;
-    const issueDetails = job.searchIssues?.length ? `<div class="platform-issue-list" hidden>${job.searchIssues.map(issue => `<p><strong>${esc(platformName(issue.platform))} · ${issue.phase === 'partial' ? '部分检索失败' : issue.phase === 'manual_required' ? '需要登录' : '平台异常'}</strong><span>${esc(issue.message)}</span></p>`).join('')}</div>` : '';
-    return `<article class="job" data-job="${esc(job.id)}"><div class="job-title">${esc(job.queryName || job.goodsId || '未命名任务')} <span class="candidate-total">${esc(job.total)} 条候选</span>${job.searchIssues?.length ? '<span class="platform-issue-tag">有平台异常</span>' : ''}</div><div class="job-meta">${esc(status)}</div><div>已识别 ${compared}/${job.total}</div><progress max="100" value="${pct}"></progress><div class="job-dashboard"><div><span>待人工核对</span><strong>${counts.pending}</strong></div><div><span>需重试</span><strong>${failed + notStarted}</strong></div><div><span>已排除</span><strong>${counts.excluded}</strong></div><div><span>确认同款</span><strong>${counts.confirmed}</strong></div></div><div class="job-counts">抓取候选 ${esc(job.total)} 条 · 模型建议 ${compared} 条${job.autoRetryCount ? ` · 自动重试 ${job.autoRetryCount}/3` : ''}${job.manualRetryRounds ? ` · 手动续轮 ${job.manualRetryRounds} 次` : ''}</div><section class="platform-search-summary"><h3>${isTaobao?'淘宝搜索覆盖':'四个平台搜索覆盖'}</h3>${platformSummary}<small>“收到”是平台返回候选；“本批候选”是通过条件后进入本批的数量。平台报告总数可能更大；17网两组报告可能重复。历史统计未保存时标为未知。</small></section>${priceComparison}${taobaoComparison}<div class="job-followup">${followup}<button class="view-all-results secondary">查看全部候选</button></div>${issueDetails}${job.error ? `<div class="job-error">${esc(comparisonError(job.error))}</div>` : ''}
+    const issueDetails = searchIssues.length ? `<div class="platform-issue-list" hidden>${searchIssues.map(issue => `<p><strong>${esc(platformName(issue.platform))} · ${issue.phase === 'partial' ? '部分检索失败' : issue.phase === 'manual_required' ? '需要登录' : '平台异常'}</strong><span>${esc(issue.message)}</span></p>`).join('')}</div>` : '';
+    return `<article class="job" data-job="${esc(job.id)}"><div class="job-title">${esc(job.queryName || job.goodsId || '未命名任务')} <span class="candidate-total">${shownItems.length} 条可见候选</span>${searchIssues.length ? '<span class="platform-issue-tag">有平台异常</span>' : ''}</div><div class="job-meta"><span>${esc(status)}</span>${headerRetry}</div>${job.pendingLocationCount?`<p class="legacy-warning">${job.pendingLocationCount} 款杭州发货待确认。 <button class="open-buyer-record secondary">去选择保留或隐藏</button></p>`:'' }<div>已识别 ${compared}/${shownItems.length}</div><progress max="100" value="${pct}"></progress><div class="job-dashboard"><div><span>待人工核对</span><strong>${counts.pending}</strong></div><div><span>需重试</span><strong>${failed + notStarted}</strong></div><div><span>已排除</span><strong>${counts.excluded}</strong></div><div><span>确认同款</span><strong>${counts.confirmed}</strong></div></div><div class="job-counts">可见候选 ${shownItems.length} 条${hiddenCount?` · 设置隐藏 ${hiddenCount} 条`:""} · 模型建议 ${compared} 条${job.autoRetryCount ? ` · 自动重试 ${job.autoRetryCount}/3` : ''}${job.manualRetryRounds ? ` · 手动续轮 ${job.manualRetryRounds} 次` : ''}</div><section class="platform-search-summary"><h3>${isTaobao?'淘宝搜索覆盖':'供应平台搜索覆盖'}</h3>${platformSummary}<small>“收到”是平台返回候选；“本批候选”是通过条件后进入本批的数量。平台报告总数可能更大；17网两组报告可能重复。历史统计未保存时标为未知。</small></section>${priceComparison}${taobaoComparison}<div class="job-followup">${followup}<button class="view-all-results secondary">查看全部候选</button></div>${issueDetails}${job.error ? `<div class="job-error">${esc(comparisonError(job.error))}</div>` : ''}
       <div class="job-times"><span>创建：<time>${esc(taskTime(job.createdAt))}</time></span><span>最近更新：<time>${esc(taskTime(job.updatedAt))}</time></span>${job.retryCount ? `<span>已重试 ${esc(job.retryCount)} 次 · 最近：<time>${esc(taskTime(job.lastRetryAt))}</time></span>` : ''}${job.retryOf ? '<span>重比记录</span>' : ''}</div>
-      <div class="job-review"><label>结果口径<select class="review-mode" ${locked ? 'disabled' : ''}>${[['manual','人工确认模式'],['direct','模型建议模式（结论暂定）']].map(([value,label]) => `<option value="${value}" ${FindReview.mode(job.reviewMode) === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label><p>${esc(FindReview.text(job.items, job.reviewMode))}</p><small>匹配分只用于排序参考，不代表同款概率；${FindReview.thresholdText(scoreThreshold)}自动排除。颜色、光线和拍摄背景不同通常不影响同款判断。</small><p class="review-message" role="status"></p></div>
-      <details class="job-results" ${expanded.has(job.id) ? 'open' : ''}><summary>查看全部候选（${job.items.length}）</summary><div class="candidate-filters"><label>平台<select class="platform-filter">${[['all','全部平台'],['wsy','网商园'],['zwd','17 网'],['qcc','青创网'],['e3hui','衣衫汇'],['taobao','淘宝']].map(([value,label]) => `<option value="${value}" ${platform === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label><label>状态<select class="review-filter">${[['recommended','推荐先看'],['pending','待人工'],['retry','需重试'],['excluded','已排除'],['all','全部候选']].map(([value,label]) => `<option value="${value}" ${filter === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label><span class="filter-result-count">当前 ${filtered.length} 条</span></div>${filter === 'retry' && failed + notStarted ? `<button class="retry-job secondary" data-job="${esc(job.id)}" ${locked ? 'disabled' : ''}>重试本批未识别候选</button>` : ''}${rows || '<p class="muted">当前筛选没有结果。</p>'}${filtered.length > limit ? '<button class="show-more secondary">再显示 8 条</button>' : ''}${stageName !== 'export' ? `<button class="export-job secondary" data-job="${esc(job.id)}">导出完整记录</button>` : ''}</details>${legacy && !locked ? `<div class="legacy-warning">旧结果可能使用了缩略图。重新比对会创建新任务，原记录保留，并重新计费。<button class="recompare-job secondary" data-job="${esc(job.id)}">用高清图逐张重新比对</button></div>` : ''}<button class="delete-job secondary" ${(locked || detailsBusy) ? `disabled title="${detailsBusy ? '商品详情采集中，暂不能删除' : '排队和识别中的任务不能删除'}"` : ''}>删除本批记录</button></article>`;
+      <div class="job-review">${linked?'<p class="muted">模型建议与人工结论分别保留，人工审核状态与商品工作台同步。</p>':`<details class="record-review-settings"><summary>高级：结果展示口径</summary><label>结果口径<select class="review-mode" ${locked ? 'disabled' : ''}>${[['manual','人工确认模式'],['direct','模型建议模式（结论暂定）']].map(([value,label]) => `<option value="${value}" ${FindReview.mode(job.reviewMode) === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label></details>`}<p>${esc(FindReview.text(shownItems, linked?'manual':job.reviewMode))}</p><small>匹配分只用于排序参考，不代表同款概率；${FindReview.thresholdText(scoreThreshold)}自动排除。颜色、光线和拍摄背景不同通常不影响同款判断。</small><p class="review-message" role="status"></p></div>
+      <details class="job-results" ${expanded.has(job.id) ? 'open' : ''}><summary>查看全部候选（${shownItems.length}）</summary><div class="candidate-filters"><label>平台<select class="platform-filter">${[['all','全部平台'],['wsy','网商园'],['zwd','17 网'],['qcc','青创网'],['e3hui','衣衫汇'],['taobao','淘宝']].filter(([value])=>value==='all'||FindCandidatePolicy.enabledPlatforms([value],snapshot.buyerSettings.candidateFilters).length).map(([value,label]) => `<option value="${value}" ${platform === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label><label>状态<select class="review-filter">${[['recommended','推荐先看'],['pending','待人工'],['retry','需重试'],['excluded','已排除'],['all','全部候选']].map(([value,label]) => `<option value="${value}" ${filter === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label><span class="filter-result-count">当前 ${filtered.length} 条</span></div>${filter === 'retry' && failed + notStarted ? `<button class="retry-job secondary" data-job="${esc(job.id)}" ${locked ? 'disabled' : ''}>重试本批未识别候选</button>` : ''}${rows || '<p class="muted">当前筛选没有结果。</p>'}${filtered.length > limit ? '<button class="show-more secondary">再显示 8 条</button>' : ''}${stageName !== 'export' ? `<button class="export-job secondary" data-job="${esc(job.id)}">导出完整记录</button>` : ''}</details>${legacy && !locked ? `<div class="legacy-warning">旧结果可能使用了缩略图。重新比对会创建新任务，原记录保留，并重新计费。<button class="recompare-job secondary" data-job="${esc(job.id)}">用高清图逐张重新比对</button></div>` : ''}<button class="delete-job secondary" ${job.deletionBlockedReason?'disabled title="'+esc(job.deletionBlockedReason)+'"':(locked || detailsBusy) ? `disabled title="${detailsBusy ? '商品详情采集中，暂不能删除' : '排队和识别中的任务不能删除'}"` : ''}>删除本批记录</button></article>`;
   }).join('') : '<div class="empty"><img src="assets/app-icon.png" alt=""><h3>开始第一条商品比对</h3><p>先添加视觉模型并连接浏览器插件，再从插件提交候选商品。前期可逐条人工审核，模型建议与人工确认分开记录。</p><button class="secondary open-settings">前往设置</button></div>';
   for (const article of $('jobs').querySelectorAll('article[data-job]')) {
     const job = snapshot.jobs.find(item => item.id === article.dataset.job);
@@ -169,11 +251,11 @@ async function refresh() {
     for (let index = 0; index < job.items.length; index++) {
       const item = job.items[index], review = FindReview.decision(item);
       const row = article.querySelector(`.result-row[data-index="${index}"]`);
-      if (!row) continue;
+      if (!row||!candidateVisible(item)) continue;
       if (item.detailUrl) {
         const open = document.createElement('button'); open.type = 'button'; open.className = 'secondary open-product-detail'; open.dataset.index = String(index); open.textContent = '打开商品链接'; row.lastElementChild.append(open);
       }
-      if (review?.verdict !== 'likely_same' || item.platform === 'taobao') continue;
+      if (job.buyerTaskId || review?.verdict !== 'likely_same' || item.platform === 'taobao') continue;
       const command = (snapshot.browserCommands || []).find(entry => entry.kind === 'product-details' && entry.jobId === job.id && entry.itemIndex === index && ['queued','claimed','failed'].includes(entry.status));
       const collect = document.createElement('button'); collect.type = 'button'; collect.className = 'secondary collect-product-details'; collect.dataset.index = String(index);
       collect.disabled = isLocked || command?.status === 'queued' || command?.status === 'claimed' || !!item.productDetails;
@@ -246,6 +328,7 @@ async function refresh() {
     const link = document.createElement('a'); link.href = URL.createObjectURL(file); link.download = `找商品-Electron任务-${job.id}.json`; link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }));
+  window.ReviewProductNav?.restorePosition(reviewProductPosition);
   } catch (error) { $('serviceState').textContent = error.message || '读取本地任务失败'; }
   finally { refreshing = false; }
 }
@@ -255,24 +338,28 @@ function maskAccount(value) {
   return `${text.slice(0, 2)}${'•'.repeat(Math.min(8, text.length - 4))}${text.slice(-2)}`;
 }
 
-async function openReview(job, index) {
+async function openReview(job,index,{productContext=false}={}) {
+  if(job.buyerTaskId&&!productContext)return openBuyerTaskFromRecord(job.id,index);
   try {
-    const item = job.items[index];
+    const item = job.items[index];if(!candidateVisible(item))throw new Error('该候选已被过滤，请在设置调整');
     const query = await window.desktop.queryImage(job.id);
     const candidateImage = item.imageEvidence ? await window.desktop.candidateImage(job.id, index) : undefined;
     const isBuyerMarketplace=!!job.buyerTaskId&&item.platform==='taobao';
     const isBuyerSupplier=!!job.buyerTaskId&&String(job.queryName||'').includes('供应商同款');
-    FindReviewUI.open({ item, query, candidateImage, isBuyerSupplier, isBuyerMarketplace, onSave: async input => {
+    const buyerTask=isBuyerSupplier?await window.desktop.buyerTaskDetail(job.buyerTaskId):null,a=buyerTask?.automation;
+    const constructionItem=a?.supplierDetailReview&&a.supplier?.platform===item.platform&&a.supplier?.detailUrl===item.detailUrl?{...item,visualComparison:a.supplierDetailReview}:undefined;
+    FindReviewUI.open({ item, query, candidateImage, constructionItem, isBuyerSupplier, isBuyerMarketplace,
+      ...(isBuyerSupplier?{loadEvidence:()=>window.desktop.buyerReviewEvidence(job.id,index),fullEvidenceImage:(context,side,imageIndex)=>window.desktop.buyerFullComparisonImage(context.taskId,context.candidateIndex,side,imageIndex)}:{}),onSave: async input => {
       const {continueBuyer=false,...reviewInput}=input||{};
       if(continueBuyer&&isBuyerMarketplace){
         const result=await window.desktop.confirmBuyerTaobao(job.buyerTaskId,job.id,index,reviewInput,FindReview.signature(item));
         notify(result.continued?'已人工确认淘宝套图来源，自动流程继续到互拓采集。':'已人工确认同款并关联为淘宝套图来源。');showPage('buyer');
-        await refresh();return;
+        await refresh();await window.BuyerAutoUI?.refreshCurrentTask(job.buyerTaskId);return;
       }
       await window.desktop.reviewItem(job.id, index, input ? reviewInput : null, FindReview.signature(item));
       if(continueBuyer){
-        await window.desktop.confirmBuyerComparisonCandidate(job.id,index);
-        notify('已人工确认这款商品，自动买手流程已继续到供应商资料采集。');
+        await window.desktop.confirmBuyerComparisonCandidate(job.id,index,buyerTask?.supplierDetailReviewToken);
+        notify('已人工确认同款，继续当前商品。');
         showPage('buyer');
       } else if (input?.verdict === 'likely_same' && item.platform === 'taobao') {
         notify('淘宝同款结论已保存；请在买手自动化中点击“选作套图来源”。');
@@ -287,32 +374,30 @@ async function openReview(job, index) {
           notify('已确认同款，正在从当前浏览器的供应商页面采集商品资料和图片。');
         } catch (error) { notify(`人工结论已保存；详情未能入队：${errorText(error)}`); }
       }
-      await refresh();
+      await refresh();if(job.buyerTaskId)await window.BuyerAutoUI?.refreshCurrentTask(job.buyerTaskId);
     } });
   } catch (error) { $('serviceState').textContent = error.message || '读取审核图片失败'; }
 }
-window.openBuyerCandidateReview=async(jobId,index)=>{await refresh();const job=snapshot?.jobs.find(row=>row.id===jobId);if(!job?.items[index])throw new Error('没有可打开的淘宝候选记录');return openReview(job,index);};
+window.openBuyerCandidateReview=async(jobId,index)=>{await refresh();const job=snapshot?.jobs.find(row=>row.id===jobId);if(!job?.items[index])throw new Error('没有可打开的候选记录');return openReview(job,index,{productContext:true});};
+window.openBuyerSupplierReview=window.openBuyerCandidateReview;
+async function openBuyerTaskFromRecord(jobId,index){const context=await window.desktop.buyerComparisonContext(jobId,index);showPage('buyer');await window.BuyerAutoUI.openTask(context.taskId,{candidateIndex:context.candidateIndex,kind:context.kind});}
 async function viewImage(job, index) {
   try {
     const item = job.items[index];
     const image = item.imageEvidence ? await window.desktop.candidateImage(job.id, index) : item.imageUrl;
-    let dialog = $('imageDialog');
-    if (!dialog) { dialog = document.createElement('dialog'); dialog.id = 'imageDialog'; dialog.className = 'review-dialog image-dialog'; document.body.append(dialog); }
-    dialog.innerHTML = `<div class="review-heading"><h2>商品图片</h2><button type="button">关闭</button></div><p>${item.imageEvidence ? `本次送模图片 ${esc(item.imageEvidence.width)}×${esc(item.imageEvidence.height)}，来源 ${esc(item.imageEvidence.sourceWidth)}×${esc(item.imageEvidence.sourceHeight)}` : '尚无送模图片记录，当前显示平台图片；旧结果建议重新比对。'}</p><img class="image-full" alt="放大商品图" referrerpolicy="no-referrer">`;
-    dialog.querySelector('img').src = image;
-    dialog.querySelector('button').onclick = () => dialog.close();
-    dialog.showModal();
+    FindImageViewer.open({id:'imageDialog',src:image,alt:item.title||'商品图片'});
   } catch (error) { notify(errorText(error)); }
 }
 $('jobs').addEventListener('click', event => {
   const article = event.target.closest('article[data-job]');
   const job = snapshot?.jobs.find(job => job.id === article?.dataset.job);
   if (!job) return;
+  if(event.target.closest('.open-buyer-record')){const button=event.target.closest('.open-buyer-record');void openBuyerTaskFromRecord(job.id,button.dataset.index===undefined?undefined:Number(button.dataset.index)).catch(error=>notify(errorText(error)));return;}
   if (event.target.closest('.delete-job')) openDeleteJobs([job]);
   if (event.target.closest('.view-image')) void viewImage(job, Number(event.target.closest('.view-image').dataset.index));
   if (event.target.closest('.review-item')) void openReview(job, Number(event.target.closest('.review-item').dataset.index));
   if (event.target.closest('.review-next')) {
-    const index = job.items.map((item,index)=>({item,index})).filter(({item})=>FindReview.matchesFilter(item,'pending',job.reviewMode,job.items)).sort((a,b)=>FindReview.compare(a.item,b.item,job.reviewMode))[0]?.index;
+    const index = job.items.map((item,index)=>({item,index})).filter(({item})=>candidateVisible(item)&&FindReview.matchesFilter(item,'pending',job.reviewMode,job.items)).sort((a,b)=>FindReview.compare(a.item,b.item,job.reviewMode))[0]?.index;
     if (index !== undefined) void openReview(job, index);
   }
   if (event.target.closest('.show-more')) { limits.set(job.id, (limits.get(job.id) || 8) + 8); void refresh(); }
@@ -324,11 +409,15 @@ function openDeleteJobs(jobs) {
   if (!deletable.length) return;
   deletingJobs = deletable.map(job => job.id); deletingUser = snapshot.user.id;
   $('deleteJobsTitle').textContent = deletable.length === 1 ? '删除这批任务记录？' : `清空 ${deletable.length} 批任务记录？`;
-  $('deleteJobsText').textContent = '请核对创建时间，以下批次将从当前账号的本机记录中删除。';
+  $('deleteJobsText').textContent = '请核对创建时间，以下批次将从当前账号的本机记录中删除；关联未完成商品的记录已保留。';
   $('deleteJobsList').innerHTML = deletable.map(job => `<li>${esc(taskTime(job.createdAt))} · ${esc(job.queryName || job.goodsId || '未命名任务')} · ${esc(job.total)} 张候选</li>`).join('');
   $('deleteJobsError').textContent = '';
   $('deleteJobsDialog').showModal();
 }
+window.JobRecordActions={
+  deleteReason(id){const job=snapshot?.jobs.find(row=>row.id===id);if(!job||!snapshot?.authenticated)return'任务已变化，请刷新记录';if(deletingJobsBusy)return'正在删除记录，请稍候';if(job.deletionBlockedReason)return job.deletionBlockedReason;if(['queued','processing'].includes(job.status)||retryingJobs.has(id))return'任务正在排队或识别，完成后可删除';if(collectingDetails(id))return'商品详情正在采集，完成后可删除';return'';},
+  openDelete(id){if(this.deleteReason(id))return;const job=snapshot.jobs.find(row=>row.id===id);if(job)openDeleteJobs([job]);}
+};
 $('clearJobs').addEventListener('click', () => openDeleteJobs(snapshot?.jobs || []));
 $('cancelDeleteJobs').addEventListener('click', () => { if (!deletingJobsBusy) $('deleteJobsDialog').close(); });
 $('deleteJobsDialog').addEventListener('cancel', event => { if (deletingJobsBusy) event.preventDefault(); });
@@ -361,7 +450,7 @@ $('jobs').addEventListener('change', async event => {
   }
 });
 
-$('navWork').addEventListener('click', () => showPage(false));
+$('navWork').addEventListener('click', () => {const taskId=!$('buyerPage').hidden&&window.BuyerAutoUI?.comparisonTaskId();showPage('work');if(taskId)void window.desktop.buyerSupplierComparisonContext(taskId).then(target=>window.openBuyerComparisonJob(target.jobId)).catch(error=>notify(errorText(error)));});
 $('navBuyer').addEventListener('click', () => showPage('buyer'));
 $('navDrafts').addEventListener('click', () => {showPage('drafts');void window.loadBuyerDrafts?.(true);});
 $('navDouyin').addEventListener('click', () => showPage('douyin'));
@@ -407,9 +496,10 @@ $('closeModel').addEventListener('click', closeModel); $('cancelModel').addEvent
 $('modelDialog').addEventListener('close', () => { $('apiKey').value = ''; });
 $('providerPreset').addEventListener('change', () => {
   const preset = $('providerPreset').value;
-  const endpoints = { qwen: 'https://dashscope.aliyuncs.com/compatible-mode/v1', openai: 'https://api.openai.com/v1', local: 'http://127.0.0.1:11434/v1', custom: '' };
+  const endpoints = { qwen: 'https://dashscope.aliyuncs.com/compatible-mode/v1', deepseek:'https://api.deepseek.com',openai: 'https://api.openai.com/v1', local: 'http://127.0.0.1:11434/v1', custom: '' };
   $('modelEndpoint').value = endpoints[preset];
-  if (!$('modelId').value) { $('modelName').value = ({ qwen: '百炼视觉模型', openai: 'OpenAI 视觉模型', local: '本机视觉模型', custom: '' })[preset]; $('modelCode').value = preset === 'qwen' ? 'qwen3.7-plus' : ''; }
+  if (!$('modelId').value) { $('modelName').value = ({ qwen: '百炼视觉模型', deepseek:'DeepSeek Flash 互拓备用模型',openai: 'OpenAI 视觉模型', local: '本机视觉模型', custom: '' })[preset]; $('modelCode').value = preset === 'qwen' ? 'qwen3.7-plus' : preset==='deepseek'?'deepseek-flash':''; }
+  if(preset==='deepseek')$('jsonMode').checked=true;
 });
 $('modelForm').addEventListener('submit', async event => {
   event.preventDefault(); $('saveModel').disabled = true; $('modelMessage').textContent = '';

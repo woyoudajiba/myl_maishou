@@ -2,16 +2,104 @@
 const $ = id => document.getElementById(id);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const TOKEN_KEY = 'maishou-tdl-token';
-async function loadOwnErp(){
-  const result=await api('/maishou/api/erp-config/me');
-  $('own-erp-status').textContent=result.ready?'已连接互拓':result.error||'请保存互拓账号';
-  $('own-erp-username').value=result.account?.username||'';$('own-erp-password').value='';
-  $('own-erp-password').placeholder=result.account?.hasPassword?'已在服务器加密保存，留空保持':'请填写互拓密码';
+const ownUsername = $('own-erp-username'), ownPassword = $('own-erp-password');
+const ownSave = $('own-erp-save'), ownTest = $('own-erp-test'), ownClear = $('own-erp-clear');
+const ownTestInput = $('own-erp-test-input');
+let ownErpAccount = null;
+let ownErpBusy = false;
+
+function renderOwnErpControls() {
+  ownUsername.disabled = ownPassword.disabled = ownSave.disabled = ownErpBusy || !ownErpAccount;
+  ownSave.textContent = ownErpAccount?.hasPassword ? '修改账号和密码' : '保存账号';
+  ownTest.disabled = ownErpBusy || !ownErpAccount?.configured;
+  ownTestInput.disabled = ownUsername.disabled || !ownUsername.value.trim() || !ownPassword.value;
+  ownClear.disabled = ownErpBusy || !ownErpAccount?.hasPassword;
 }
-async function ownErpAction(button,callback){button.disabled=true;$('own-erp-message').textContent='';try{const message=await callback();if(message)$('own-erp-message').textContent=message;}catch(error){$('own-erp-message').textContent=error.message;}finally{button.disabled=false;}}
-$('own-erp-form').addEventListener('submit',event=>{event.preventDefault();void ownErpAction(event.submitter,async()=>{await api('/maishou/api/erp-config/me',{method:'PUT',body:JSON.stringify({username:$('own-erp-username').value,password:$('own-erp-password').value})});$('own-erp-password').value='';await loadOwnErp();return'账号已在服务器加密保存。';});});
-$('own-erp-test').addEventListener('click',event=>void ownErpAction(event.currentTarget,async()=>{const result=await api('/maishou/api/erp-config/test',{method:'POST'});return`连接成功：${result.dictionaries} 项字典、${result.categories} 个类别。`;}));
-$('own-erp-clear').addEventListener('click',event=>void ownErpAction(event.currentTarget,async()=>{await api('/maishou/api/erp-config/me',{method:'DELETE'});await loadOwnErp();return'当前账号凭据已清除。';}));
+function renderOwnErp(result) {
+  ownErpAccount = result.account;
+  $('own-erp-status').textContent = result.ready ? '采集账号已配置' : result.error || '请保存互拓账号';
+  ownUsername.value = ownErpAccount.username;
+  ownPassword.value = '';
+  renderOwnErpControls();
+}
+function ownErpMessage(text, error = false) {
+  const message = $('own-erp-message');
+  message.textContent = text;
+  message.classList.toggle('error', error);
+}
+$('own-erp-form').addEventListener('input', () => {
+  ownErpMessage('');
+  renderOwnErpControls();
+});
+async function loadOwnErp() {
+  const session = token();
+  try {
+    const result = await api('/maishou/api/erp-config/me');
+    if (token() === session) {
+      renderOwnErp(result);
+      if (location.hash === '#own-erp-panel') $('own-erp-panel').scrollIntoView({ block: 'start' });
+    }
+  } catch (error) {
+    if (token() === session) ownErpMessage(error.message, true);
+  }
+}
+async function ownErpAction(progress, request, apply) {
+  if (ownErpBusy || !ownErpAccount) return;
+  const session = token();
+  ownErpBusy = true;
+  renderOwnErpControls();
+  ownErpMessage(progress);
+  try {
+    const result = await request();
+    if (token() === session) ownErpMessage(apply(result));
+  } catch (error) {
+    if (token() === session) ownErpMessage(error.message, true);
+  } finally {
+    if (token() === session) {
+      ownErpBusy = false;
+      renderOwnErpControls();
+    }
+  }
+}
+$('own-erp-form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!ownErpAccount || ownErpBusy) return;
+  const credentials = { username: ownUsername.value, password: ownPassword.value };
+  ownPassword.value = '';
+  if (!ownErpAccount.hasPassword) {
+    void ownErpAction('正在保存账号…',
+      () => api('/maishou/api/erp-config/me', { method: 'PUT', body: JSON.stringify(credentials) }),
+      result => { renderOwnErp(result); return '账号已在服务器加密保存。'; });
+    return;
+  }
+  void ownErpAction('正在验证互拓账号和密码…',
+    () => api('/maishou/api/erp-config/me/credentials', {
+      method: 'POST', body: JSON.stringify({ ...credentials, updatedAt: ownErpAccount.updatedAt })
+    }),
+    ({ account }) => {
+      ownErpAccount = { ...ownErpAccount, username: account.username, updatedAt: account.updatedAt };
+      ownUsername.value = account.username;
+      return '互拓账号和密码已验证并更新。';
+    });
+});
+ownTest.addEventListener('click', () => void ownErpAction('正在检查互拓连接…',
+  () => api('/maishou/api/erp-config/test', { method: 'POST' }),
+  result => `连接成功，已读取 ${result.dictionaries} 项字典和 ${result.categories} 个类别。`));
+ownTestInput.addEventListener('click', () => {
+  if (ownTestInput.disabled || !$('own-erp-form').reportValidity()) return;
+  const credentials = { username: ownUsername.value, password: ownPassword.value };
+  if (ownErpAccount.updatedAt) credentials.updatedAt = ownErpAccount.updatedAt;
+  const body = JSON.stringify(credentials);
+  void ownErpAction('正在测试输入的互拓账号和密码…',
+    () => api('/maishou/api/erp-config/me/credentials/test', { method: 'POST', body }),
+    result => {
+      if (result.ok !== true) throw new Error('互拓连接测试结果无效，请重试。');
+      return '测试通过，互拓登录和资料读取正常。可以保存。';
+    });
+});
+ownClear.addEventListener('click', () => void ownErpAction('正在清除账号…',
+  () => api('/maishou/api/erp-config/me', { method: 'DELETE' }),
+  result => { renderOwnErp(result); return '当前账号凭据已清除。'; }));
 let accountId = '';
 let currentData = null;
 const number = value => new Intl.NumberFormat('zh-CN').format(Number(value) || 0);
@@ -24,7 +112,6 @@ async function api(url, options={}){
   return payload;
 }
 function renderSummary(data){
-  void loadOwnErp().catch(error=>{$('own-erp-message').textContent=error.message;});
   currentData=data;
   $('requests').textContent=number(data.totals.requests);
   $('success-line').textContent=`成功 ${number(data.totals.succeeded)} · 失败 ${number(data.totals.failed)}`;
@@ -57,8 +144,8 @@ async function load(){
   const data=await api(`/maishou/api/usage${suffix}`);
   renderSummary(data);
 }
-function showDashboard(){ $('login-view').hidden=true; $('dashboard').hidden=false; }
-function showLogin(){ $('login-view').hidden=false; $('dashboard').hidden=true; $('account-badge').hidden=true; sessionStorage.removeItem(TOKEN_KEY);$('own-erp-password').value='';$('own-erp-username').value=''; }
+function showDashboard(){ $('login-view').hidden=true; $('dashboard').hidden=false; void loadOwnErp(); }
+function showLogin(){ $('login-view').hidden=false; $('dashboard').hidden=true; $('account-badge').hidden=true; sessionStorage.removeItem(TOKEN_KEY);ownErpBusy=false;ownErpAccount=null;ownPassword.value='';ownUsername.value='';$('own-erp-status').textContent='正在读取';ownErpMessage('');renderOwnErpControls(); }
 $('login-form').addEventListener('submit',async event=>{
   event.preventDefault();const form=event.currentTarget;$('login-error').textContent='';
   const button=event.submitter;button.disabled=true;

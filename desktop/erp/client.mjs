@@ -2,7 +2,14 @@ import { parseErpJson, externalIdFromUrl, normalizeCollection, prepareDraftAttem
 import { setTimeout as waitFor } from 'node:timers/promises';
 
 export class ErpError extends Error {
-  constructor(message, { status = null, code = null, ambiguous = false } = {}) { super(message); this.name = 'ErpError'; this.status = status; this.code = code; this.ambiguous = ambiguous; }
+  constructor(message, { status = null, code = null, ambiguous = false, notForwarded = false } = {}) {
+    super(message);
+    this.name = 'ErpError';
+    this.status = status;
+    this.code = code;
+    this.ambiguous = ambiguous;
+    this.notForwarded = notForwarded;
+  }
 }
 export class ErpClient {
   #config; #fetch; #tenantId; #accessToken; #refreshToken = ''; #expiresAt = 0; #authPromise = null;
@@ -44,11 +51,20 @@ export class ErpClient {
       // Upstream msg may contain credentials or private request fields. Keep status/code only.
       const diagnosticCode=typeof data?.code==='number'?data.code:typeof data?.code==='string'&&/^ERP_[A-Z0-9_]{1,48}$/.test(data.code)?data.code:null;
       const codeLabel=diagnosticCode??'缺失';
-      const message=isDuplicate&&diagnosticCode==='ERP_UPSTREAM_TIMEOUT'
-        ?'互拓商品查询上游超过代理等待时限，尚无查重结论，已暂停新增。可重试；若再次超时请 ERP 维护人员检查慢查询。'
-        :isDuplicate?`互拓商品查重未成功（HTTP ${response.status}，业务码 ${codeLabel}）；尚无查重结论，已暂停新增。请检查互拓商品查询服务后重试`
-          :`ERP 请求失败（HTTP ${response.status}，业务码 ${codeLabel}）`;
-      throw new ErpError(message, { status: response.status, code: diagnosticCode, ambiguous: !readOnly && (response.status >= 500 || (response.ok && typeof data?.code !== 'number')) });
+      let message = `ERP 请求失败（HTTP ${response.status}，业务码 ${codeLabel}）`;
+      if (configManaged(this.#config) && response.status === 403 && diagnosticCode === 'ERP_CREDENTIALS_REJECTED') {
+        message = '互拓拒绝了已保存的账号或密码。请在买手后台「我的互拓账号」更新账号和密码，检查连接通过后继续原商品。';
+      } else if (isDuplicate) {
+        message = diagnosticCode === 'ERP_UPSTREAM_TIMEOUT'
+          ? '互拓商品查询上游超过代理等待时限，尚无查重结论，已暂停新增。可重试；若再次超时请 ERP 维护人员检查慢查询。'
+          : `互拓商品查重未成功（HTTP ${response.status}，业务码 ${codeLabel}）；尚无查重结论，已暂停新增。请检查互拓商品查询服务后重试`;
+      }
+      const notForwarded = !readOnly && !response.ok && configManaged(this.#config)
+        && response.headers?.get('x-erp-request-forwarded') === 'false';
+      throw new ErpError(message, {
+        status: response.status, code: diagnosticCode, notForwarded,
+        ambiguous: !readOnly && !notForwarded && (response.status >= 500 || (response.ok && typeof data?.code !== 'number'))
+      });
     }
     return data.data;
   }
@@ -89,6 +105,12 @@ export class ErpClient {
   permissions(signal) { return this.request('/system/auth/get-permission-info',{signal}); }
   dictionaries(signal) { return this.request('/system/dict-data/list-all-simple',{signal}); }
   categories(signal) { return this.request('/erp/category/list',{signal}); }
+  async uploadSizeImage(bytes,name='size-chart.png',signal){
+    if(!(bytes instanceof Uint8Array)||!bytes.length||bytes.length>8*1024*1024)throw new ErpError('尺码裁切图片无效或超过8MB');
+    const form=new FormData();form.append('file',new Blob([bytes],{type:'image/png'}),name);form.append('path','buyer/size-crops');
+    const result=await this.request('/infra/file/upload',{method:'POST',body:form,signal}),value=typeof result==='string'?result:result?.url;
+    try{const url=new URL(value);if(!['https:','http:'].includes(url.protocol)||url.username||url.password||url.hash)throw Error();return url.href;}catch{throw new ErpError('尺码图上传未返回有效图片地址，未继续提交商品');}
+  }
   suppliers(name,signal) { if(!name?.trim())return Promise.resolve([]);return this.request(`/erp/supplier-infos/sample-list?name=${encodeURIComponent(name)}`,{signal}); }
   supplierDirectory(signal) { return this.request('/erp/supplier-infos/getSupplier',{signal}); }
   controls(categoryName,signal) { return Promise.all([this.request('/erp/category/info',{signal}),this.request(`/erp/attributes-extend/extend-category?categoryTypeName=${encodeURIComponent(categoryName)}&productNo=`,{signal})]); }
@@ -119,6 +141,10 @@ export class ErpClient {
     let accepted;
     try{accepted=await this.request('/taobao/product-crawler/taobao_product_crawler_add',{method:'POST',body:{article_no:task.articleNo||'',supplier_name:task.supplierName||'',url:task.url},signal});}
     catch(error){
+      if (error.notForwarded) {
+        await checkpoint('', { state: 'not_sent' });
+        throw error;
+      }
       if(error.ambiguous){await checkpoint(id,{state:'unknown'});return{state:'waiting',externalId:id,reason:'采集提交回执暂未确认，稍后查询原商品记录',uncertain:true};}
       throw error;
     }
@@ -187,12 +213,18 @@ export class ErpClient {
     if(attempt.mode!=='direct_pending'||attempt.productNo!==checked.productNo)throw new ErpError('互拓提交快照与商品编码不一致');
     if(priorSubmission){
       if(priorSubmission.key!==checked.key||priorSubmission.productNo!==checked.productNo)throw new ErpError('原提交记录与当前商品不一致，禁止重新新增');
-      return {...priorSubmission,queryOnly:true};
+      if (priorSubmission.state !== 'not_sent') return {...priorSubmission,queryOnly:true};
     }
     const journal={key:checked.key,productNo:checked.productNo,state:'submitting',startedAt:new Date().toISOString()};
     await checkpoint(journal); // A failed journal write must prevent the POST.
     try { await this.request('/erp/product-addition/add',{method:'POST',body:checked.body,signal}); }
     catch(error){
+      if (error instanceof ErpError && error.notForwarded) {
+        const result = { ...journal, state: 'not_sent', code: error.code, status: error.status,
+          error: `网关未向互拓发送本次保存请求。可重试保存原商品资料。 ${error.message}` };
+        await checkpoint(result);
+        return result;
+      }
       if(error instanceof ErpError&&error.code===400&&!error.ambiguous){const rejected={...journal,state:'rejected',code:400,status:error.status,rejectedAt:new Date().toISOString(),error:'互拓明确拒绝本次商品资料，请修正必填字段后继续；本次没有成功回执'};await checkpoint(rejected);return rejected;}
       // Even an explicit rejection is retained. A later retry reconciles the
       // original request instead of assuming the non-idempotent write is safe.

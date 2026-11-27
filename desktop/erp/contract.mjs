@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import colorEvidence from '../sku-intersection.js';
 
 export const ERP_CONTRACT_VERSION = '2026-11-03-drafts';
 
@@ -39,13 +40,9 @@ export function normalizeCollection(record) {
   const images = [...new Set([image, ...strings(publicPic.main_pic11), ...strings(publicPic.main_pic34), ...strings(publicPic.detail_pic)].filter(Boolean))];
   const productTitle = title || text(p.title);
   if (!productTitle || !images.length) return { state: 'waiting', reason: '等待商品标题与图片资料' };
-  const legacyColors = strings(p.colors), legacyPics = strings(p.color_pic), legacyRemarks = strings(p.color_remark);
-  const colors = Array.isArray(p.collection_colors)
-    ? p.collection_colors.filter(object).map(c => ({ name: text(c.name), sourceName: text(c.sourceName), image: text(c.image), remark: text(c.remark) }))
-    : legacyColors.map((name, i) => ({ name, sourceName: name, image: legacyPics[i] || '', remark: legacyRemarks[i] || '' }));
   return { state: 'ready', source: {
     title: productTitle, description: text(p.description), category: text(p.product_type_name), industry: text(p.industry), season: text(p.season),
-    images, variants: [], colors, sizes: Array.isArray(p.collection_sizes) ? p.collection_sizes : strings(p.size_category),
+    images, variants: [], colors: colorEvidence.marketplaceColors({rawPrefill:p}), sizes: Array.isArray(p.collection_sizes) ? p.collection_sizes : strings(p.size_category),
     originalPlatformData: object(p.collection_product_data) ? p.collection_product_data : null,
     origin: 'erp', externalId: String(record.externalId || ''), collectionSource: text(p.collection_source),
     // ERP prefill frequently contains placeholder zeroes; none are trusted commercial facts.
@@ -75,10 +72,15 @@ export function prepareDraftAttempt(payload, key = randomUUID()) {
 // back by its complete product code, never replayed automatically.
 export function prepareProductAttempt(payload, key = randomUUID()) {
   if (!present(key) || key.length > 64 || /[\r\n]/.test(key)) throw new Error('本机提交检查点编号无效');
-  const errors = validateDraftPayload(payload);
-  if(!present(payload.company))errors.push('缺少 company');
-  if (errors.length) throw new Error(`待审核商品资料未就绪：${errors.join('；')}`);
+  const errors = validateProductPayload(payload);
+  if (errors.length) throw Object.assign(new Error(`待审核商品资料未就绪：${errors.join('；')}`),{missing:errors});
   return Object.freeze({ key, body: JSON.stringify(payload), contractVersion: ERP_CONTRACT_VERSION, mode: 'direct_pending', productNo: [payload.storeHouse, payload.productType, payload.supplierAb, payload.articleNo].join('-') });
+}
+
+export function validateProductPayload(payload){
+  const errors=validateDraftPayload(payload);
+  if(!present(payload?.company))errors.push('缺少 company');
+  return errors;
 }
 
 export const additionFields = new Set([
@@ -102,6 +104,7 @@ export function validateDraftPayload(p) {
   if (!Array.isArray(p.material) || !p.material.length || p.material.some(v => !present(v)) || !Array.isArray(p.materialRate) || p.materialRate.length !== p.material.length) errors.push('材质与比例必须成对提供');
   else { const rates = p.materialRate.map(v => typeof v === 'string' && /^\d+(\.\d+)?$/.test(v) ? Number(v) : NaN); if (rates.some(v => !Number.isFinite(v) || v < 0 || v > 100) || Math.abs(rates.reduce((a,b)=>a+b,0) - 100) > 1e-7) errors.push('材质比例合计必须为 100'); }
   if (!present(p.sizePic)) errors.push('缺少尺码参考图');
+  if(typeof p.sizePic==='string'&&/^(?:local-size-crop:|data:|file:)/.test(p.sizePic))errors.push('尺码裁切尚未上传，不能提交本机图片地址');
   if (!present(p.buyerName)) errors.push('缺少登录买手身份');
   for (const key of ['industry','season','style','ageState']) if (!present(p[key])) errors.push(`缺少 ${key}`);
   if (typeof p.talkCost !== 'number' || !Number.isFinite(p.talkCost) || p.talkCost <= 0 || p.talkCost > 1000) errors.push('买手成本须大于 0 且不超过 1000');

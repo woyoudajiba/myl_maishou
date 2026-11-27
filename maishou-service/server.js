@@ -4,6 +4,7 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { AgentMemoryStore } = require('./agent-memory-store');
 
 const DEFAULT_TDL_AUTH_URL = 'https://wsfile.cn/myladmin/api/auth/me';
 const DEFAULT_UPSTREAM_URL = 'https://api.viaapi.cn/v1/chat/completions';
@@ -14,6 +15,7 @@ const MAX_USAGE_DAYS = 120;
 const MAX_ERP_BODY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_ERP_PROXY_BASE = 'https://wsfile.cn/maishou/api';
 const FORMAL_ERP_BASE_URL = 'http://8.148.144.131/prod-api/admin-api';
+const erpNotForwarded = { 'X-Erp-Request-Forwarded': 'false' };
 const allowedErpRoutes = [
   ['GET', /^\/system\/auth\/get-permission-info$/], ['GET', /^\/system\/dict-data\/list-all-simple$/],
   ['GET', /^\/system\/tenant\/get-id-by-name$/], ['GET', /^\/erp\/category\/list$/], ['GET', /^\/erp\/category\/info$/],
@@ -45,12 +47,12 @@ function parseBearer(request) {
   return match?.[1] || '';
 }
 
-function parseEncryptionKey(value) {
+function parseEncryptionKey(value, name = 'ERP_MAPPING_KEY') {
   const raw = String(value || '').trim();
   if (/^[a-f0-9]{64}$/i.test(raw)) return Buffer.from(raw, 'hex');
   const decoded = Buffer.from(raw, 'base64');
   if (decoded.length === 32) return decoded;
-  throw new Error('ERP_MAPPING_KEY 必须是 32 字节 hex 或 base64 密钥');
+  throw new Error(name + ' 必须是 32 字节 hex 或 base64 密钥');
 }
 
 function safeMapping(value = {}) {
@@ -62,6 +64,10 @@ function safeMapping(value = {}) {
     enabled: value.enabled !== false,
     updatedAt: String(value.updatedAt || '')
   };
+}
+
+function mappingUpdatedAt(previous) {
+  return new Date(Math.max(Date.now(), (Date.parse(previous?.updatedAt) || 0) + 1)).toISOString();
 }
 
 class ErpMappingStore {
@@ -77,35 +83,77 @@ class ErpMappingStore {
       if (decoded.settings && typeof decoded.settings === 'object' && !Array.isArray(decoded.settings)) this.settings = { ...decoded.settings };
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
-  async save() {
-    const operation = this.queue.catch(() => {}).then(async () => {
-      const iv = crypto.randomBytes(12), cipher = crypto.createCipheriv('aes-256-gcm', this.key, iv);
-      const payload = JSON.stringify({ rows: [...this.rows.values()], users: [...this.users.values()], settings: this.settings });
-      const data = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
-      const envelope = { version: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
-      await fs.mkdir(path.dirname(this.file), { recursive: true });
-      const temporary = `${this.file}.tmp`; await fs.writeFile(temporary, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600 }); await fs.rename(temporary, this.file);
-    }); this.queue = operation; return operation;
+  mutate(update) {
+    const operation = this.queue.then(async () => {
+      const next = { rows: new Map(this.rows), users: new Map(this.users), settings: this.settings };
+      const { value, persist = true } = update(next);
+      if (persist) {
+        const iv = crypto.randomBytes(12), cipher = crypto.createCipheriv('aes-256-gcm', this.key, iv);
+        const payload = JSON.stringify({ rows: [...next.rows.values()], users: [...next.users.values()], settings: next.settings });
+        const data = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+        const envelope = { version: 1, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
+        await fs.mkdir(path.dirname(this.file), { recursive: true });
+        const temporary = `${this.file}.tmp`;
+        await fs.writeFile(temporary, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600 });
+        await fs.rename(temporary, this.file);
+      }
+      Object.assign(this, next);
+      return value;
+    });
+    this.queue = operation.catch(() => {});
+    return operation;
   }
   get(accountId) { const row = this.rows.get(String(accountId)); return row ? { ...row } : null; }
   list() { return [...this.rows.values()].map(row => ({ ...safeMapping(row), hasPassword: !!row.password })); }
   listUsers() { return [...this.users.values()].map(user => ({ ...user, mapped: this.rows.has(user.id) })); }
   getSettings() { return { ...this.settings }; }
-  async setSettings(settings) { const previous=this.settings;this.settings = { ...settings };try{await this.save();}catch(error){this.settings=previous;throw error;} return { ...this.settings }; }
+  setSettings(settings) {
+    return this.mutate(state => {
+      state.settings = { ...settings };
+      return { value: { ...state.settings } };
+    });
+  }
   async rememberUser(user) {
-    const previous = this.users.get(String(user.id));
-    this.users.set(String(user.id), { id: String(user.id), username: String(user.username || previous?.username || '').slice(0, 120), displayName: String(user.displayName || previous?.displayName || '').slice(0, 120), lastSeenAt: new Date().toISOString() });
-    if (!previous || previous.username !== user.username || previous.displayName !== user.displayName) await this.save();
+    const id = String(user.id);
+    await this.mutate(({ users }) => {
+      const previous = users.get(id);
+      const username = String(user.username || previous?.username || '').slice(0, 120);
+      const displayName = String(user.displayName || previous?.displayName || '').slice(0, 120);
+      users.set(id, { id, username, displayName, lastSeenAt: new Date().toISOString() });
+      return { persist: !previous || previous.username !== username || previous.displayName !== displayName };
+    });
   }
-  async set(accountId, value) {
-    const id = String(accountId || '').trim(); const known = this.users.get(id); const username = String(value.username || '').trim(); const password = String(value.password || this.rows.get(id)?.password || '');
-    if (!known) throw Object.assign(new Error('请先让该 TDL 用户登录一次，刷新后再登记互拓账号'), { status: 404 });
-    if (!username || username.length > 160 || !password || password.length > 512 || /[\r\n]/.test(username+password)) throw Object.assign(new Error('请填写有效的互拓账号和密码'), { status: 400 });
-    if (this.rows.has(id) && username!==this.rows.get(id).username && !value.password) throw Object.assign(new Error('更换互拓账号时请填写对应密码'), { status: 400 });
-    const previous=this.rows.get(id);this.rows.set(id, { accountId: id, tdlUsername: known.username, displayName: known.displayName, username, password, enabled: value.enabled !== false, updatedAt: new Date().toISOString() });
-    try{await this.save();}catch(error){if(previous)this.rows.set(id,previous);else this.rows.delete(id);throw error;}return safeMapping(this.rows.get(id));
+  set(accountId, input) {
+    const id = String(accountId || '').trim();
+    return this.mutate(({ rows, users }) => {
+      const known = users.get(id), previous = rows.get(id);
+      const username = String(input.username || '').trim(), password = String(input.password || previous?.password || '');
+      if (!known) throw Object.assign(new Error('请先让该 TDL 用户登录一次，刷新后再登记互拓账号'), { status: 404 });
+      if (!username || username.length > 160 || !password || password.length > 512 || /[\r\n]/.test(username + password)) throw Object.assign(new Error('请填写有效的互拓账号和密码'), { status: 400 });
+      if (previous && username !== previous.username && !input.password) throw Object.assign(new Error('更换互拓账号时请填写对应密码'), { status: 400 });
+      const row = { accountId: id, tdlUsername: known.username, displayName: known.displayName, username, password, enabled: input.enabled !== false, updatedAt: mappingUpdatedAt(previous) };
+      rows.set(id, row);
+      return { value: safeMapping(row) };
+    });
   }
-  async remove(accountId) { const id=String(accountId),previous=this.rows.get(id);this.rows.delete(id);try{await this.save();}catch(error){if(previous)this.rows.set(id,previous);throw error;} }
+  replaceCredentials(accountId, expected, credentials) {
+    return this.mutate(({ rows }) => {
+      const current = rows.get(accountId);
+      if (!current || current.updatedAt !== expected.updatedAt || current.username !== expected.username
+        || current.enabled !== expected.enabled || current.password !== expected.password) {
+        throw Object.assign(new Error('该互拓账号的配置已变更，请刷新页面后重试。'), { status: 409 });
+      }
+      const row = { ...current, username: credentials.username, password: credentials.password, updatedAt: mappingUpdatedAt(current) };
+      rows.set(accountId, row);
+      return { value: safeMapping(row) };
+    });
+  }
+  async remove(accountId) {
+    await this.mutate(({ rows }) => {
+      rows.delete(String(accountId));
+      return {};
+    });
+  }
 }
 class EmptyErpMappingStore {
   async load() {}
@@ -258,6 +306,11 @@ class UsageStore {
 function createServer({ env = process.env, fetchImpl = (...args) => fetch(...args), usageStore, erpMappings, authCacheMs = 0, now = () => Date.now() } = {}) {
   const store = usageStore || new UsageStore(env.USAGE_FILE || path.join(__dirname, 'data', 'usage.json'));
   const mappings = erpMappings || (env.ERP_MAPPING_KEY ? new ErpMappingStore(env.ERP_MAPPING_FILE || path.join(__dirname, 'data', 'erp-mappings.json'), env.ERP_MAPPING_KEY) : new EmptyErpMappingStore());
+  const memoryKey = env.AGENT_MEMORY_KEY || env.ERP_MAPPING_KEY;
+  const memories = memoryKey ? new AgentMemoryStore(
+    env.AGENT_MEMORY_FILE || path.join(path.dirname(env.USAGE_FILE || path.join(__dirname, 'data', 'usage.json')), 'agent-memory.sqlite'),
+    parseEncryptionKey(memoryKey, env.AGENT_MEMORY_KEY ? 'AGENT_MEMORY_KEY' : 'ERP_MAPPING_KEY'), now
+  ) : null;
   const secret = String(env.VIAAPI_API_KEY || '').trim();
   const authUrl = env.TDL_AUTH_URL || DEFAULT_TDL_AUTH_URL;
   const upstreamUrl = env.VIAAPI_CHAT_COMPLETIONS_URL || DEFAULT_UPSTREAM_URL;
@@ -304,29 +357,46 @@ function createServer({ env = process.env, fetchImpl = (...args) => fetch(...arg
     return user;
   }
 
-  async function erpToken(user, mapping, settings, rejectedToken = '') {
+  async function requestErpGrant(mapping, settings, refreshToken = '') {
     if (!validErpSettings(settings)) throw Object.assign(new Error('服务器互拓连接暂不可用'), { status: 503 });
+    const form = new URLSearchParams(refreshToken
+      ? { grant_type: 'refresh_token', refresh_token: refreshToken }
+      : { grant_type: 'password', username: mapping.username, password: mapping.password });
+    let response;
+    try {
+      response = await fetchImpl(settings.erpBaseUrl + '/system/oauth2/token', {
+        method: 'POST', redirect: 'error',
+        headers: { Authorization: `Basic ${Buffer.from(`${settings.erpClientId}:${settings.erpClientSecret}`).toString('base64')}`, 'tenant-id': settings.erpTenantId, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString(), signal: AbortSignal.timeout(20000)
+      });
+    } catch {
+      throw Object.assign(new Error('互拓授权服务暂不可用'), { status: 503 });
+    }
+    const payload = await response.json().catch(() => null), body = payload?.data;
+    if (!refreshToken && String(payload?.code) === '1002000000') {
+      throw Object.assign(new Error('互拓拒绝了已保存的账号或密码。请更新互拓账号和密码后检查连接。'), {
+        status: 403, code: 'ERP_CREDENTIALS_REJECTED'
+      });
+    }
+    if (!response.ok || payload?.code !== 0 || !body?.access_token || !body?.refresh_token) {
+      throw Object.assign(new Error('互拓账号授权失败，请联系管理员检查映射'), { status: response.status >= 400 && response.status < 500 ? 403 : 503 });
+    }
+    return { accessToken: String(body.access_token), refreshToken: String(body.refresh_token), expiresAt: now() + Number(body.expires_in || 3600) * 1000 };
+  }
+
+  async function erpToken(user, mapping, settings, rejectedToken = '') {
     const scope = crypto.createHash('sha256').update(JSON.stringify([settings.erpBaseUrl, settings.erpTenantId, settings.erpClientId, settings.erpClientSecret, mapping.username, mapping.password])).digest('hex');
     const saved = erpTokens.get(user.id), cached = saved?.scope === scope ? saved : null;
     if (cached && cached.accessToken !== rejectedToken && cached.expiresAt > now() + 5000) return cached.accessToken;
     const pending = erpGrants.get(user.id);
     if (pending?.scope === scope) return pending.promise;
-    const requestGrant = async refresh => {
-      const form = new URLSearchParams({ grant_type: refresh ? 'refresh_token' : 'password', ...(refresh ? { refresh_token: cached?.refreshToken || '' } : { username: mapping.username, password: mapping.password }) });
-      let response;
-      try { response = await fetchImpl(`${settings.erpBaseUrl.replace(/\/$/, '')}/system/oauth2/token`, { method: 'POST', redirect: 'error', headers: { Authorization: `Basic ${Buffer.from(`${settings.erpClientId}:${settings.erpClientSecret}`).toString('base64')}`, 'tenant-id':settings.erpTenantId, 'Content-Type': 'application/x-www-form-urlencoded' }, body: form.toString(), signal: AbortSignal.timeout(20000) }); }
-      catch { throw Object.assign(new Error('互拓授权服务暂不可用'), { status: 503 }); }
-      const payload = await response.json().catch(() => null), body = payload?.data;
-      if (!response.ok || payload?.code !== 0 || !body?.access_token || !body?.refresh_token) throw Object.assign(new Error('互拓账号授权失败，请联系管理员检查映射'), { status: response.status >= 400 && response.status < 500 ? 403 : 503 });
-      return { accessToken: String(body.access_token), refreshToken: String(body.refresh_token), expiresAt: now() + Number(body.expires_in || 3600) * 1000, scope };
-    };
     const flight = { scope };
     flight.promise = (async () => {
       try {
-        let result;
-        if (cached?.refreshToken) { try { result = await requestGrant(true); } catch { result = await requestGrant(false); } }
-        else result = await requestGrant(false);
-        if (erpGrants.get(user.id) === flight) erpTokens.set(user.id, result);
+        const result = cached?.refreshToken
+          ? await requestErpGrant(mapping, settings, cached.refreshToken).catch(() => requestErpGrant(mapping, settings))
+          : await requestErpGrant(mapping, settings);
+        if (erpGrants.get(user.id) === flight) erpTokens.set(user.id, { ...result, scope });
         return result.accessToken;
       } catch (error) {
         if (erpTokens.get(user.id) === saved) erpTokens.delete(user.id);
@@ -337,18 +407,35 @@ function createServer({ env = process.env, fetchImpl = (...args) => fetch(...arg
     return flight.promise;
   }
 
-  async function requestErp(user, mapping, settings, route, { method = 'GET', body, headers = {}, timeoutMs = 110000 } = {}) {
+  async function sendErpRequest(settings, route, token, { method = 'GET', body, headers = {}, timeoutMs = 110000 } = {}) {
+    let upstream, raw;
+    try {
+      upstream = await fetchImpl(settings.erpBaseUrl.replace(/\/$/, '') + route, {
+        method, body, headers: { ...headers, Authorization: `Bearer ${token}`, 'tenant-id': settings.erpTenantId },
+        redirect: 'error', signal: AbortSignal.timeout(timeoutMs)
+      });
+      raw = Buffer.from(await upstream.arrayBuffer());
+    } catch {
+      throw Object.assign(new Error('互拓服务请求超时，请稍后重试。'), { status: 503, code: 'ERP_UPSTREAM_TIMEOUT' });
+    }
+    if (raw.byteLength > MAX_ERP_BODY_BYTES) throw Object.assign(new Error('互拓响应超过允许大小。'), { status: 502 });
+    let payload;
+    try { payload = JSON.parse(raw.toString('utf8')); } catch { /* Forward non-JSON responses unchanged. */ }
+    return { upstream, raw, payload };
+  }
+
+  async function requestErp(user, mapping, settings, route, options = {}) {
+    const { method = 'GET' } = options;
     const pathname = new URL(route, 'http://localhost').pathname;
     const readOnly = method === 'GET' || method === 'POST' && ['/erp/pool-product/page', '/erp/product-draft/page'].includes(pathname);
-    let token = await erpToken(user, mapping, settings);
+    let token;
+    try { token = await erpToken(user, mapping, settings); }
+    catch (error) {
+      // Only the initial grant happens before any business request is sent.
+      throw Object.assign(new Error(error.message), { status: error.status, code: error.code, notForwarded: true });
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
-      let upstream, raw;
-      try {
-        upstream = await fetchImpl(settings.erpBaseUrl.replace(/\/$/, '') + route, { method, body, headers: { ...headers, Authorization: `Bearer ${token}`, 'tenant-id': settings.erpTenantId }, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
-        raw = Buffer.from(await upstream.arrayBuffer());
-      } catch { throw Object.assign(new Error('互拓服务请求超时，请稍后重试。'), { status: 503, code: 'ERP_UPSTREAM_TIMEOUT' }); }
-      if (raw.byteLength > MAX_ERP_BODY_BYTES) throw Object.assign(new Error('互拓响应超过允许大小。'), { status: 502 });
-      let payload; try { payload = JSON.parse(raw.toString('utf8')); } catch { /* Forward non-JSON responses unchanged. */ }
+      const { upstream, raw, payload } = await sendErpRequest(settings, route, token, options);
       const unauthorized = upstream.status === 401 || payload?.code === 401 || payload?.code === '401';
       if (!unauthorized) return { upstream, raw, payload };
       if (!readOnly || attempt === 1) {
@@ -361,20 +448,104 @@ function createServer({ env = process.env, fetchImpl = (...args) => fetch(...arg
     }
   }
 
+  function validErpCredentials(username, password) {
+    return typeof username === 'string' && typeof password === 'string'
+      && !!username.trim() && username.length <= 160 && !!password && password.length <= 512
+      && !/[\r\n]/.test(username + password);
+  }
+
+  async function updateErpCredentials(request, response, accountId) {
+    const { username, password, updatedAt, ...extra } = await readJson(request, 4096);
+    if (Object.keys(extra).length || typeof updatedAt !== 'string' || !validErpCredentials(username, password)) {
+      return json(response, 400, { error: '请填写有效的互拓账号和新密码。' });
+    }
+    const current = mappings.get(accountId);
+    if (!current) return json(response, 404, { error: '该 TDL 用户尚未配置互拓账号。' });
+    if (current.updatedAt !== updatedAt) {
+      return json(response, 409, { error: '该互拓账号的配置已变更，请刷新页面后重试。' });
+    }
+    const credentials = { username: username.trim(), password };
+    try {
+      await requestErpGrant(credentials, erpSettings());
+    } catch (error) {
+      const message = error.code === 'ERP_CREDENTIALS_REJECTED'
+        ? '互拓拒绝了输入的账号或密码，请核对后重试。'
+        : error.message;
+      return json(response, error.status || 503, { error: message, code: error.code });
+    }
+    try {
+      const account = await mappings.replaceCredentials(accountId, current, credentials);
+      invalidateErpToken(accountId);
+      return json(response, 200, { account });
+    } catch (error) {
+      if (error.status === 409) return json(response, 409, { error: error.message });
+      return json(response, 500, { error: '服务器未能保存新密码，请稍后重试。' });
+    }
+  }
+
+  async function checkErpCredentials(request, response, accountId = '') {
+    const { username, password, updatedAt, ...extra } = await readJson(request, 4096);
+    if (Object.keys(extra).length || !validErpCredentials(username, password)
+      || updatedAt !== undefined && typeof updatedAt !== 'string') {
+      return json(response, 400, { error: '请填写有效的互拓账号和密码。' });
+    }
+    if (accountId && !mappings.listUsers().some(item => item.id === accountId)) {
+      return json(response, 404, { error: 'TDL 用户不存在，请刷新账号列表。' });
+    }
+    const before = accountId ? mappings.get(accountId) : null;
+    if (before && before.updatedAt !== updatedAt || !before && updatedAt !== undefined) {
+      return json(response, 409, { error: '该互拓账号已变更，请刷新后重新测试。' });
+    }
+    const settings = erpSettings();
+    let grant;
+    try {
+      grant = await requestErpGrant({ username: username.trim(), password }, settings);
+    } catch (error) {
+      const message = error.code === 'ERP_CREDENTIALS_REJECTED'
+        ? '互拓拒绝了输入的账号或密码，请检查后重试。'
+        : error.message || '互拓账号密码检查失败，请稍后重试。';
+      return json(response, error.status || 503, { error: message, code: error.code });
+    }
+
+    try {
+      const result = await readErpAccount(route => sendErpRequest(settings, route, grant.accessToken, { timeoutMs: 20000 }));
+      const after = accountId ? mappings.get(accountId) : null;
+      if (before?.updatedAt !== after?.updatedAt || before?.username !== after?.username) {
+        return json(response, 409, { error: '测试期间该互拓账号已变更，请重新测试。' });
+      }
+      return json(response, 200, result);
+    } catch (error) {
+      return json(response, error.status || 502, {
+        error: '互拓登录成功，权限或商品资料读取检查未通过。请核对互拓权限或稍后重试。',
+        code: 'ERP_CREDENTIAL_TEST_READ_FAILED'
+      });
+    }
+  }
+
   async function readRaw(request, maxBytes = MAX_ERP_BODY_BYTES) {
     const chunks = []; let size = 0;
     for await (const chunk of request) { size += chunk.length; if (size > maxBytes) throw Object.assign(new Error('ERP 请求体超过大小限制'), { status: 413 }); chunks.push(chunk); }
     return Buffer.concat(chunks);
   }
-  async function testErpAccount(user,mapping){
-    if(!mapping?.enabled)throw Object.assign(new Error('请先保存互拓账号和密码'),{status:400});
-    const settings=erpSettings(),summary={};
-    for(const [label,route] of [['permissions','/system/auth/get-permission-info'],['dictionaries','/system/dict-data/list-all-simple'],['categories','/erp/category/list']]){
-      const {upstream,payload:body}=await requestErp(user,mapping,settings,route,{timeoutMs:20000});
-      if(!upstream.ok||body?.code!==0)throw Object.assign(new Error('互拓登录或读取权限检查未通过'),{status:502});
-      summary[label]=Array.isArray(body.data)?body.data.length:true;
+  async function readErpAccount(read) {
+    const summary = {};
+    for (const [label, route] of [
+      ['permissions', '/system/auth/get-permission-info'],
+      ['dictionaries', '/system/dict-data/list-all-simple'],
+      ['categories', '/erp/category/list']
+    ]) {
+      const { upstream, payload } = await read(route);
+      if (!upstream.ok || payload?.code !== 0) {
+        throw Object.assign(new Error('互拓登录或读取权限检查未通过'), { status: 502 });
+      }
+      summary[label] = Array.isArray(payload.data) ? payload.data.length : true;
     }
-    return {ok:true,...summary};
+    return { ok: true, ...summary };
+  }
+  async function testErpAccount(user, mapping) {
+    if (!mapping?.enabled) throw Object.assign(new Error('请先保存互拓账号和密码'), { status: 400 });
+    const settings = erpSettings();
+    return readErpAccount(route => requestErp(user, mapping, settings, route, { timeoutMs: 20000 }));
   }
 
   async function proxyErp(request, response, user) {
@@ -383,16 +554,18 @@ function createServer({ env = process.env, fetchImpl = (...args) => fetch(...arg
     const settings = erpSettings();
     if (pathname === '/erp/product-draft/add' && settings.draftApiConfirmed !== true) return json(response, 403, { error: '互拓草稿写入未由管理员启用。' });
     if (pathname === '/erp/product-draft/convert' && settings.draftConvertConfirmed !== true) return json(response, 403, { error: '互拓待审核转换未由管理员启用。' });
-    if (pathname === '/erp/product-addition/add' && settings.directSaveConfirmed !== true) return json(response, 403, { error: '互拓直接保存待审核未由管理员启用。' });
+    if (pathname === '/erp/product-addition/add' && settings.directSaveConfirmed !== true) return json(response, 403, { error: '互拓直接保存待审核未由管理员启用。' }, erpNotForwarded);
     const mapping = mappings.get(user.id);
-    if (!mapping || !mapping.enabled) return json(response, 403, { error: '当前 TDL 账号尚未配置互拓账号，请联系管理员。' });
+    if (!mapping || !mapping.enabled) return json(response, 403, { error: '当前 TDL 账号尚未配置互拓账号，请联系管理员。' }, erpNotForwarded);
     const url = new URL(request.url, 'http://localhost');
     const body = ['GET', 'HEAD'].includes(request.method) ? undefined : await readRaw(request);
     const headers = { Accept: 'application/json' };
     for (const name of ['content-type', 'idempotency-key']) if (request.headers[name]) headers[name] = request.headers[name];
     let upstream, raw;
     try { ({upstream,raw}=await requestErp(user,mapping,settings,url.pathname+url.search,{method:request.method,body,headers})); }
-    catch (error) { return json(response,error.status||503,{code:error.code||'ERP_UNAVAILABLE',error:error.message}); }
+    catch (error) {
+      return json(response, error.status || 503, { code: error.code || 'ERP_UNAVAILABLE', error: error.message }, error.notForwarded ? erpNotForwarded : {});
+    }
     response.writeHead(upstream.status, { 'Content-Type': upstream.headers.get('content-type') || 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     response.end(Buffer.from(raw));
   }
@@ -403,8 +576,17 @@ function createServer({ env = process.env, fetchImpl = (...args) => fetch(...arg
     const token = parseBearer(request);
     let user;
     try { user = await identify(token); }
-    catch (error) { return json(response, error.status || 503, { error: error.status === 401 ? '请使用有效的 TDL 账号登录。' : 'TDL 登录服务暂不可用，请稍后重试。' }); }
+    catch (error) {
+      const headers = allowedErpRoutes.some(([method, pattern]) => method === request.method && pattern.test(pathname)) ? erpNotForwarded : {};
+      return json(response, error.status || 503, { error: error.status === 401 ? '请使用有效的 TDL 账号登录。' : 'TDL 登录服务暂不可用，请稍后重试。' }, headers);
+    }
 
+    if (pathname === '/agent-memory/me' && ['GET', 'POST'].includes(request.method)) {
+      if (!memories) return json(response, 503, { error: '云端记忆存储尚未配置' });
+      const changes = request.method === 'POST' ? (await readJson(request, 192 * 1024)).changes : [];
+      if (!Array.isArray(changes)) return json(response, 400, { error: '记忆同步批次无效' });
+      return json(response, 200, { version: 1, ...memories.sync(user.id, changes) });
+    }
     if (pathname === '/erp-config/me' && ['GET','PUT','DELETE'].includes(request.method)) {
       await mappings.rememberUser(user);
       if(request.method==='PUT'){
@@ -416,7 +598,13 @@ function createServer({ env = process.env, fetchImpl = (...args) => fetch(...arg
       const mapping = mappings.get(user.id);
       const settings=erpSettings(),ready=!!(mapping&&mapping.enabled&&validErpSettings(settings));
       const error=!mapping||!mapping.enabled?'请填写自己的互拓账号和密码。':!validErpSettings(settings)?'账号已保存，服务器连接设置暂不可用。':'';
-      return json(response, 200, { ready, error, account:{username:mapping?.username||'',hasPassword:!!mapping?.password,configured:!!mapping?.enabled}, config: ready ? { baseUrl: DEFAULT_ERP_PROXY_BASE, tenantId:'managed', username:mapping.username, canSubmitDrafts:settings.draftApiConfirmed===true, canConvertDrafts:settings.draftConvertConfirmed===true, canSavePending:settings.directSaveConfirmed===true } : null });
+      return json(response, 200, { ready, error, account:{username:mapping?.username||'',hasPassword:!!mapping?.password,configured:!!mapping?.enabled,updatedAt:mapping?.updatedAt||''}, config: ready ? { baseUrl: DEFAULT_ERP_PROXY_BASE, tenantId:'managed', username:mapping.username, canSubmitDrafts:settings.draftApiConfirmed===true, canConvertDrafts:settings.draftConvertConfirmed===true, canSavePending:settings.directSaveConfirmed===true } : null });
+    }
+    if (pathname === '/erp-config/me/credentials' && request.method === 'POST') {
+      return updateErpCredentials(request, response, user.id);
+    }
+    if (pathname === '/erp-config/me/credentials/test' && request.method === 'POST') {
+      return checkErpCredentials(request, response, user.id);
     }
     if(request.method==='POST'&&pathname==='/erp-config/test'){
       try{return json(response,200,await testErpAccount(user,mappings.get(user.id)));}catch(error){return json(response,error.status||503,{error:error.message});}
@@ -443,6 +631,16 @@ function createServer({ env = process.env, fetchImpl = (...args) => fetch(...arg
     }
     if (pathname.startsWith('/erp-config/accounts/')) {
       if (!user.isAdmin) return json(response, 403, { error: '仅 TDL 管理员可以管理互拓账号映射。' });
+      const credentialTestSuffix = '/credentials/test';
+      if (request.method === 'POST' && pathname.endsWith(credentialTestSuffix)) {
+        const accountId = decodeURIComponent(pathname.slice('/erp-config/accounts/'.length, -credentialTestSuffix.length));
+        return checkErpCredentials(request, response, accountId);
+      }
+      const credentialSuffix = '/credentials';
+      if (request.method === 'POST' && pathname.endsWith(credentialSuffix)) {
+        const accountId = decodeURIComponent(pathname.slice('/erp-config/accounts/'.length, -credentialSuffix.length));
+        return updateErpCredentials(request, response, accountId);
+      }
       if(request.method==='POST'&&pathname.endsWith('/test')){
         const accountId=decodeURIComponent(pathname.slice('/erp-config/accounts/'.length,-5));
         try{return json(response,200,await testErpAccount({id:accountId},mappings.get(accountId)));}catch(error){return json(response,error.status||503,{error:error.message});}
@@ -516,6 +714,7 @@ function createServer({ env = process.env, fetchImpl = (...args) => fetch(...arg
   }
 
   const server = http.createServer((request, response) => { void route(request, response).catch(error => { if (!response.headersSent) json(response, error.status||500, { error: [400,404,413].includes(error.status)?error.message:'服务暂时不可用。' }); else response.destroy(); }); });
+  server.on('close', () => memories?.close());
   return { server, store, mappings, listen: (port = Number(env.PORT || 4600), host = env.HOST || '127.0.0.1') => new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => { server.removeListener('error', reject); resolve(server.address()); });

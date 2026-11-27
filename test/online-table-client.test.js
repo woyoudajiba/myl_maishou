@@ -72,3 +72,9 @@ test('供应商货号随当前任务回写，保留任务ID和版本门禁，不
   await client.updateTask('22222222-2222-4222-8222-222222222222','task-id',{supplierArticleNo:'D2603',articleNo:'不要覆盖',automationStep:'collection_wait'},2);
   assert.deepEqual(requests[0].patch,{supplierArticleNo:'D2603',automationStep:'collection_wait'});assert.equal(requests[0].taskId,'task-id');assert.equal(requests[0].ifVersion,2);
 });
+
+test('更换供应商专用货号重置按原样传递，普通用户字段仍不进入任务回写',async()=>{
+ const requests=[],client=new OnlineTableClient({tableId:'11111111-1111-4111-8111-111111111111',authToken:'fixture',transport:async(_url,options)=>{requests.push(JSON.parse(options.body));return Response.json({row:{version:4,articleNo:''}});}}),reset={id:'33333333-3333-4333-8333-333333333333',previousArticleNo:'OLD1'};
+ await client.updateTask('22222222-2222-4222-8222-222222222222','task-id',{supplierArticleNoReset:reset,automationStep:'supplier_compare',automationState:'attention',title:'不覆盖'},3);
+ assert.deepEqual(requests[0].patch,{automationState:'attention',automationStep:'supplier_compare',supplierArticleNoReset:reset});assert.equal(requests[0].ifVersion,3);
+});

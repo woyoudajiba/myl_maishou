@@ -110,7 +110,7 @@ test('人工继续原任务会新建淘宝搜图命令并恢复队列，旧失�
   bridge=createDesktopBridge({port:0,dataDir:path.join(dir,'jobs'),onTaobaoSearchFailed:(id,error)=>workflow.failTaobaoSearch(id,error)});const local=await bridge.start(),headers={'Content-Type':'application/json','X-Desktop-Token':local.token},base=`http://127.0.0.1:${local.port}`;
   const original=await bridge.enqueueTaobaoSearch({buyerTaskId:task.id,imageData,sourceType:'image'});await workflow.queueTaobaoSearch(task.id,original.id);
   await fetch(base+'/v1/browser-commands/next',{headers});const response=await fetch(base+`/v1/browser-commands/${original.id}/ack`,{method:'POST',headers,body:JSON.stringify({status:'failed',error:'当前插件浏览器未登录淘宝，请先登录后重试'})});assert.equal(response.status,200);
-  await workflow.patchAutomation(task.id,{step:'marketplace',state:'attention',enabled:true});const providers=createBuyerProviders({workflow,bridge,settings:{},model:()=>null}),engine=new BuyerEngine({workflow,providers});engine.resume=async()=>{};
+  await workflow.patchAutomation(task.id,{step:'marketplace',state:'attention',enabled:true});const providers=createBuyerProviders({workflow,bridge,settings:{},model:()=>null}),engine=new BuyerEngine({workflow,providers});engine.continueTask=async()=>{};
   await engine.retry(task.id);const current=bridge.snapshot().browserCommands.at(-1);assert.notEqual(current.id,original.id);assert.equal(current.status,'queued');assert.equal(bridge.snapshot().taobaoPaused,false);assert.equal(task.marketplaceSearch.commandId,current.id);
   const result=await providers.marketplace(task);assert.equal(result.waiting,true);assert.equal(bridge.snapshot().browserCommands.length,2);assert.equal(task.automation.state,'queued');await engine.close();
 });

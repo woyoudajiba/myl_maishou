@@ -65,13 +65,13 @@ test('完整商品先保存到互拓草稿，人工检查后才转入待审核',
 
 test('旧ERP查重失败任务可直接继续到资料采集，不再查询重复商品',async t=>{
   const workflow=await setup(t),task=workflow.state.tasks[0];let duplicateCalls=0,updates=0;
-  const engine=new BuyerEngine({workflow,providers:{onTaskUpdated:async()=>{updates++;},validateTask:async()=>{},duplicates:async()=>{duplicateCalls++;throw Error('不应查询ERP商品池');}},signal:new AbortController().signal});engine.resume=async()=>{};
+  const engine=new BuyerEngine({workflow,providers:{onTaskUpdated:async()=>{updates++;},validateTask:async()=>{},duplicates:async()=>{duplicateCalls++;throw Error('不应查询ERP商品池');}},signal:new AbortController().signal});engine.continueTask=async()=>{};
   await workflow.patchAutomation(task.id,{step:'duplicate_check',state:'attention',enabled:false,marketplace:{url:'https://item.taobao.com/item.htm?id=12345678'},duplicateReview:{status:'failed',error:'HTTP 503'}});
   await engine.retry(task.id);
   const a=workflow.task(task.id).automation;
   assert.equal(a.step,'collection');assert.equal(a.state,'queued');assert.equal(a.enabled,true);assert.equal(a.erpDuplicatePolicy,'manual_after_pending');
   assert.equal(a.duplicateReview.status,'skipped');assert.equal(a.duplicateReview.previousStatus,'failed');assert.equal(duplicateCalls,0);assert.equal(updates,1);
-  await assert.rejects(()=>engine.retry(task.id),/仅待处理或停止任务可重试/);await engine.close();
+  const beforeStep=task.automation.step;await engine.retry(task.id);assert.equal(task.automation.step,beforeStep);await engine.close();
 });
 test('资料完整的新任务直接越过互拓查重进入采集步骤',async t=>{
   const workflow=await setup(t),task=workflow.state.tasks[0];let duplicateCalls=0,marketplaceCalls=0,collectCalls=0;
@@ -100,20 +100,29 @@ test('互拓超时保留同一幂等键与正文；崩溃不把未知回执当�
   const workflow=await setup(t),task=workflow.state.tasks[0];await workflow.patchAutomation(task.id,{enabled:true,step:'submit',state:'queued',draftAttempt:{key:'same-key',body:'{"value":1}'}});
   let used;const engine=new BuyerEngine({workflow,providers:{submit:async task=>{used=task.automation.draftAttempt;return{state:'unknown'};}},signal:new AbortController().signal});await engine.step(task);assert.equal(used.key,'same-key');assert.equal(task.automation.state,'attention');assert.equal(task.automation.draftAttempt.body,'{"value":1}');await engine.close();
 });
-test('人工对照候选可绕过不确定的模型结论继续采集，并单独记录人工确认',async t=>{
+test('低分候选不自动采集，人工明确确认后可继续且保留模型分数',async t=>{
   const workflow=await setup(t),task=workflow.state.tasks[0];
-  const candidate={platform:'qcc',title:'需人工核对的棉服',detailUrl:'https://www.17qcc.com/goods/manual.html',imageUrl:'https://pics.17qcc.com/manual.jpg',visualComparison:{verdict:'similar',score:78,differences:['口袋细节不同'],uncertainties:['袖口被遮挡']}};
+  const candidate={platform:'qcc',title:'需人工核对的棉服',imageSimilaritySource:'qwen_multimodal_v1',detailUrl:'https://www.17qcc.com/goods/manual.html',imageUrl:'https://pics.17qcc.com/manual.jpg',visualComparison:{verdict:'similar',score:78,differences:['口袋细节不同'],uncertainties:['袖口被遮挡']}};
   await workflow.patchAutomation(task.id,{enabled:true,state:'attention',step:'supplier_compare',searchCandidates:[candidate],supplierCandidates:[],tags:['未确认供应商同款']});
-  const engine=new BuyerEngine({workflow,providers:{},signal:new AbortController().signal});await engine.close();
+  const engine=new BuyerEngine({workflow,providers:{},signal:new AbortController().signal});engine.kick=()=>{};t.after(()=>engine.close());
   await assert.rejects(()=>engine.resolveSupplier(task.id,0),/人工确认同款/);
+  assert.equal(require('../review').canCollectSupplierDetails(candidate),false);
   await engine.resolveSupplier(task.id,0,{manualConfirmed:true});
-  assert.equal(task.automation.step,'supplier_details');assert.equal(task.automation.supplier.detailUrl,candidate.detailUrl);assert.equal(task.automation.supplier.visualComparison.score,78);assert.equal(task.automation.supplierSelection.method,'manual');assert.match(task.events.at(-1).message,/人工对照图片确认/);
+  assert.equal(task.automation.step,'supplier_details');assert.equal(task.automation.supplier.detailUrl,candidate.detailUrl);assert.equal(task.automation.supplier.visualComparison.score,78);assert.equal(require('../review').canCollectSelectedSupplier(task),true);assert.equal(task.automation.supplierSelection.method,'manual');assert.match(task.events.at(-1).message,/人工对照图片确认/);
 });
 test('供应商成本、颜色尺码和成分必须有原文依据，模型臆测不能进入互拓资料',()=>{
   const details={title:'衬衫',visibleText:'货号ABC123，供货价39元，颜色黑色，尺码M L，成分100%棉',images:['https://pics.17qcc.com/size.jpg'],shopName:'测试店'};
   const valid={articleNo:'ABC123',supplierName:'测试店',cost:39,colors:['黑色'],sizes:['M','L'],materials:[{name:'棉',rate:100}],fork:0,sizeImageIndex:0,evidence:{articleNo:'货号ABC123',cost:'供货价39元',colors:'颜色黑色',sizes:'尺码M L',materials:'成分100%棉'}};
   assert.equal(validateSupplierFacts(valid,details).missing.length,0);const bad=validateSupplierFacts({...valid,cost:19,evidence:{...valid.evidence,cost:'最低价19元'}},details);assert.ok(bad.missing.includes('供应商明确供货价'));assert.equal(bad.cost,null);
   const invented=validateSupplierFacts({...valid,cost:19,colors:['红色'],materials:[{name:'聚酯纤维',rate:100}]},details);assert.equal(invented.cost,null);assert.deepEqual(invented.colors,[]);assert.deepEqual(invented.materials,[]);
+  for(const [address,code] of [['江苏常熟','CS'],['泉州（石狮）','QZ'],['福建省泉州市石狮市','QZ'],['浙江省杭州市余杭区','HZ'],['广东 广州市白云区','GZ']]){
+    assert.equal(validateSupplierFacts({...valid,warehouse:'JX'},{...details,address}).warehouse,code,address);
+    assert.equal(manualSupplierFacts({...valid,warehouse:address},null,details).warehouse,code,address);
+  }
+  for(const address of ['广东省','宁波杭州湾新区','泉州市 / 广州市']){
+    assert.equal(validateSupplierFacts(valid,{...details,address}).warehouse,'',address);
+  }
+  assert.equal(manualSupplierFacts({...valid,warehouse:'ＧＺ'},null,{...details,address:'杭州市'}).warehouse,'GZ');
 });
 test('保留中文供应商货号并要求原文完整匹配',()=>{
   const articleNo='YPD6711AB加棉套装',details={title:'棉衣套装',shopName:'异频道潮牌',visibleText:`产品货号：${articleNo}；供货价163元；颜色象牙白；尺码M；成分锦纶100%`,images:['https://pics.17qcc.com/size.jpg']};
@@ -164,9 +173,9 @@ test('互拓连接按账号加密保存，快照不回传密码或OAuth密钥，
 
 test('确认供应商即补候选货号，详情取得后补空白货号，已有值保留',async t=>{
   const workflow=await setup(t),task=workflow.state.tasks[0];
-  const candidate={platform:'wsy',goodsId:'D2603',detailUrl:'https://www.wsy.com/item.htm?id=26536882',imageUrl:'https://imgcdn.wsy.com/26536882.jpg'};
+  const candidate={imageSimilaritySource:'qwen_multimodal_v1',platform:'wsy',goodsId:'D2603',detailUrl:'https://www.wsy.com/item.htm?id=26536882',imageUrl:'https://imgcdn.wsy.com/26536882.jpg',visualComparison:{verdict:'similar',score:92}};
   await workflow.patchTask(task.id,{articleNo:''});await workflow.patchAutomation(task.id,{step:'supplier_compare',state:'attention',searchCandidates:[candidate]});
-  const engine=new BuyerEngine({workflow,providers:{onTaskUpdated:async()=>{}},signal:new AbortController().signal});engine.resume=async()=>{};t.after(()=>engine.close());
+  const engine=new BuyerEngine({workflow,providers:{onTaskUpdated:async()=>{}},signal:new AbortController().signal});engine.continueTask=async()=>{};t.after(()=>engine.close());
   await engine.resolveSupplier(task.id,0,{manualConfirmed:true});assert.equal(task.articleNo,'D2603');
   await workflow.patchTask(task.id,{articleNo:''});await engine.next(task,'supplier_facts',{supplierDetails:{url:candidate.detailUrl,sku:'D2603'}});assert.equal(task.articleNo,'D2603');
   await workflow.patchTask(task.id,{articleNo:'原表货号'});await engine.backfillSupplierArticleNo(task);assert.equal(task.articleNo,'原表货号');

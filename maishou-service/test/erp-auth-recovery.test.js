@@ -17,7 +17,7 @@ async function fixture(t, handler) {
   const address = await service.listen(0, '127.0.0.1'); t.after(() => service.close());
   return async (route = '/taobao/product-crawler/get?id=1073221934071', options = {}) => {
     const response = await fetch(`http://127.0.0.1:${address.port}${route}`, { headers: { Authorization: 'Bearer buyer', 'Content-Type': 'application/json' }, ...options });
-    return { status: response.status, body: await response.json() };
+    return { status: response.status, body: await response.json(), forwarded: response.headers.get('x-erp-request-forwarded') };
   };
 }
 
@@ -87,4 +87,57 @@ test('账号连接检查也自动恢复 ERP 401；TDL 401 不触发 ERP 授权',
   const denied = await api(undefined, { headers: { Authorization: 'Bearer expired' } }); assert.equal(denied.status, 401); assert.equal(grants, 0);
   const result = await api('/erp-config/test', { method: 'POST' }); assert.equal(result.status, 200); assert.equal(result.body.ok, true);
   assert.equal(grants, 2); assert.equal(requests, 4);
+});
+
+test('互拓明确拒绝存档凭据时停止转发，并在连接检查中提示更新账号', async t => {
+  let credentialsUpdated = false, businessCalls = 0;
+  const call = await fixture(t, async url => {
+    if (url.endsWith('/token')) return credentialsUpdated ? formGrant('fresh')
+      : Response.json({ code: 1002000000, data: null, msg: '登录失败，账号密码不正确 private-password' });
+    businessCalls++;
+    return ok(null);
+  });
+  const query = await call();
+  const submit = await call('/erp/product-addition/add', { method: 'POST', body: '{}' });
+  const connection = await call('/erp-config/test', { method: 'POST' });
+  for (const result of [query, submit]) {
+    assert.equal(result.status, 403);
+    assert.equal(result.body.code, 'ERP_CREDENTIALS_REJECTED');
+    assert.equal(result.forwarded, 'false');
+  }
+  assert.equal(connection.status, 403);
+  assert.match(connection.body.error, /更新互拓账号和密码/);
+  assert.equal(JSON.stringify([query, submit, connection]).includes('private-password'), false);
+  assert.equal(businessCalls, 0);
+
+  credentialsUpdated = true;
+  assert.equal((await call()).body.code, 0);
+  assert.equal(businessCalls, 1);
+});
+
+test('网关只在业务请求尚未转发时声明未发送', async t => {
+  let authorized = false, upstreamCalls = 0;
+  const call = await fixture(t, async url => {
+    if (url.endsWith('/token')) return authorized ? formGrant('access') : Response.json({ code: 500 });
+    upstreamCalls++;
+    if (upstreamCalls === 1) throw Error('upstream connection closed');
+    return Response.json({ code: 'ERP_UNAVAILABLE' }, {
+      status: 503, headers: { 'X-Erp-Request-Forwarded': 'false' }
+    });
+  });
+  const submit = () => call('/erp/product-addition/add', { method: 'POST', body: '{}' });
+  const rejected = await submit();
+  assert.equal(rejected.status, 503);
+  assert.equal(rejected.body.code, 'ERP_UNAVAILABLE');
+  assert.equal(rejected.forwarded, 'false');
+  assert.equal(upstreamCalls, 0);
+
+  authorized = true;
+  const unavailable = await submit();
+  assert.equal(unavailable.body.code, 'ERP_UPSTREAM_TIMEOUT');
+  assert.equal(unavailable.forwarded, null);
+  const upstreamError = await submit();
+  assert.equal(upstreamError.body.code, 'ERP_UNAVAILABLE');
+  assert.equal(upstreamError.forwarded, null);
+  assert.equal(upstreamCalls, 2);
 });

@@ -1,6 +1,6 @@
 # 在线选品表服务
 
-这是桌面端买手工作台使用的多人在线表格后端。服务保存在线表中的可选字段、商品链接、人工确认状态和互拓回执；空白行可以先保存，只有链接不为空才计入商品数量和自动处理。不保存商品图片或平台密码。SQLite 使用 WAL，表格行带 `version`，编辑冲突返回 `409`；SSE `/api/tables/:id/events` 可供网页客户端实时刷新。
+这是桌面端买手工作台使用的多人在线表格后端。服务保存表格字段、商品链接、压缩缩略图、确认状态和互拓回执。空白行可以先保存，只有链接不为空才计入商品数量。SQLite 使用 WAL 和行版本校验，编辑冲突返回 `409`。SSE `/api/tables/:id/events` 提供表格变更事件。
 
 ## 启动
 
@@ -24,6 +24,8 @@ node server.mjs
 - `GET /api/tables/:tableId/find?search=:text&index=0`：按货号、链接、标题、备注、互拓编码和固定业务字段查找，并返回第几处匹配及行偏移。
 - `GET /api/tables/:tableId/locate?position=:row`：按行号定位，返回分页偏移。
 - `POST /api/tables/:tableId/rows`：批量导入最多 1000 行。
+- `POST /api/tables/:tableId/submit` 接收买手已确认的 MCP 提交，原子创建或复用商品行并绑定本机任务。同一链接已被领取时返回现有行及任务。
+- `PUT /api/tables/:tableId/thumbnail/:rowId` 接收与已绑定任务、商品来源一致的 JPEG 缩略图。单张上限 32 KB。分页读取加 `thumbnails=1` 时包含当前页缩略图，最多 100 行。
 - `PATCH /api/tables/:tableId/rows/:rowId`：带 `ifVersion` 更新，冲突返回 `409`。
 - `POST /api/tables/:tableId/claim/:rowId`：领取已人工确认行，单行幂等竞争。
 - `POST /api/tables/:tableId/restart/:rowId`：按 `previousTaskId` 和 `ifVersion` 原子接管供应商搜索/比对阶段的异常任务，并绑定新的本机 `taskId`；其他阶段、已进入互拓或共享行版本变化均返回 `409`。

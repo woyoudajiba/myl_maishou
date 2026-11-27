@@ -8,6 +8,19 @@
   const mode = value => value === 'direct' ? 'direct' : 'manual';
   const comparison = item => item?.imageSimilaritySource === 'qwen_multimodal_v1' && Object.hasOwn(labels, item.visualComparison?.verdict) ? item.visualComparison : null;
   const validScore = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+  const supplierDetailThreshold = 92;
+  const supplierModelScore = item => validScore(item?.visualComparison?.score) ? item.visualComparison.score : null;
+  const canCollectSupplierDetails = item => supplierModelScore(item)!==null && supplierModelScore(item)>=supplierDetailThreshold;
+  // A manual selection authorizes only this candidate and this exact evidence.
+  // It does not change the model score or the automatic gallery threshold.
+  function canCollectSelectedSupplier(task,item=task?.automation?.supplier){
+    if(canCollectSupplierDetails(item))return true;
+    const a=task?.automation,selection=a?.supplierSelection;
+    return !!(comparison(item)&&decision(item)?.verdict==='likely_same'&&selection?.method==='manual'&&selection.detailUrl===item.detailUrl&&a.supplier?.platform===item.platform&&selection.evidenceSignature===signature(item));
+  }
+  const compareSupplierScores = (a,b) => (supplierModelScore(b)??-1)-(supplierModelScore(a)??-1);
+  function assertSupplierCollection(item){if(!canCollectSupplierDetails(item))throw new Error('供应商模型匹配分须达到92分才采集详情；当前'+(supplierModelScore(item)===null?'尚无有效模型分数':supplierModelScore(item)+'分')+'，不会提交浏览器采集');}
+  const constructionDifferences = item => (item?.visualComparison?.differences||[]).filter(value=>/针织|织法|织纹|罗纹|坑条|针距|织密|面料组织|面料结构|方格纹|绞花|华夫|纱线|起绒|磨毛/.test(value));
   function modelScore(item) {
     const model = comparison(item);
     if (!model || model.verdict === 'uncertain') return null;
@@ -38,7 +51,8 @@
     if (note.length > 500) throw new Error('审核备注最多 500 字');
     const score = input.verdict === 'uncertain' ? null : Object.hasOwn(input, 'score') ? input.score : modelScore(item);
     if (input.verdict !== 'uncertain' && (Object.hasOwn(input, 'score') || score !== null) && !validScore(score)) throw new Error('人工匹配分须为 0～100 的数字；看不清时请选择无法判断');
-    return { ...item, humanReview: { verdict: input.verdict, ...(Object.hasOwn(input, 'score') || input.verdict === 'uncertain' ? { score } : {}), note, signature: signature(item), reviewedAt: new Date().toISOString() } };
+    if(input.verdict==='likely_same'&&constructionDifferences(item).length&&input.constructionChecked!==true)throw new Error('存在针织或面料工艺差异，请先对照详情图核实；未确认前不能按同款继续');
+    return { ...item, humanReview: { verdict: input.verdict, ...(input.constructionChecked===true?{constructionChecked:true}:{}), ...(Object.hasOwn(input, 'score') || input.verdict === 'uncertain' ? { score } : {}), note, signature: signature(item), reviewedAt: new Date().toISOString() } };
   }
   function effective(item, reviewMode = 'manual') {
     const human = decision(item);
@@ -142,5 +156,5 @@
     : filter === 'pending' ? !!comparison(item) && !decision(item)
     : filter === 'recommended' ? !!comparison(item) && !decision(item) && ['likely_same', 'similar', 'uncertain'].includes(comparison(item).verdict)
     : filter === 'final' ? !!effective(item, reviewMode) : true;
-  return { labels, mode, comparison, modelScore, signature, decision, apply, effective, effectiveScore, corrected, compare, compareTaobao, taobaoPriority, scoreText, scoreStatus, summary, highSimilarityPriceGroups, text, status, matchesFilter, minimumScore, exclusionThreshold, thresholdText, excluded, rankingScore, belowThreshold };
+  return { labels, mode, comparison, supplierDetailThreshold, supplierModelScore, canCollectSupplierDetails,canCollectSelectedSupplier, compareSupplierScores, assertSupplierCollection, constructionDifferences, modelScore, signature, decision, apply, effective, effectiveScore, corrected, compare, compareTaobao, taobaoPriority, scoreText, scoreStatus, summary, highSimilarityPriceGroups, text, status, matchesFilter, minimumScore, exclusionThreshold, thresholdText, excluded, rankingScore, belowThreshold };
 });

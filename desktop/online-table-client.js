@@ -65,10 +65,11 @@ class OnlineTableClient {
     if (!TABLE_ID.test(String(tableId || ''))) throw new Error('请选择有效的在线选品表');
     this.tableId = String(tableId);
   }
-  async getRows({ offset = 0, limit = 200, status = '', search = '' } = {}) {
+  async getRows({ offset = 0, limit = 200, status = '', search = '', thumbnails = false } = {}) {
     if (!this.configured()) throw new Error('请先选择在线选品表');
     const query = new URLSearchParams({ offset: String(Math.max(0, offset)), limit: String(Math.min(1000, Math.max(1, limit))) });
     if (status) query.set('status', status);
+    if (thumbnails) query.set('thumbnails','1');
     if (String(search || '').trim()) query.set('search', String(search).trim().slice(0, 300));
     return this.request(`/api/tables/${this.tableId}?${query}`);
   }
@@ -111,7 +112,7 @@ class OnlineTableClient {
   }
   async updateTask(rowId, taskId, patch, ifVersion) {
     // Rebase only workflow fields belonging to the same claimed task. User edits stay intact.
-    const workflowPatch = Object.fromEntries(['automationState','automationStep','automationError','erpProductNo','supplierArticleNo'].filter(key=>Object.hasOwn(patch,key)).map(key=>[key,patch[key]]));
+    const workflowPatch = Object.fromEntries(['automationState','automationStep','automationError','erpProductNo','sourceTitle','supplierArticleNo','supplierArticleNoReset'].filter(key=>Object.hasOwn(patch,key)).map(key=>[key,patch[key]]));
     try { return await this.updateRow(rowId,workflowPatch,ifVersion,taskId); }
     catch(error){
       if(error.status!==409 || !taskId || error.current?.taskId!==taskId)throw error;
@@ -121,6 +122,19 @@ class OnlineTableClient {
   async claimRow(rowId, taskId) {
     if (!this.configured() || !TABLE_ID.test(String(rowId || ''))) throw new Error('在线选品表行编号无效');
     return this.request(`/api/tables/${this.tableId}/claim/${rowId}`, { method: 'POST', body: JSON.stringify({ taskId }) });
+  }
+  async submitProduct(input) {
+    if (!this.configured() || !TABLE_ID.test(String(input.taskId || ''))) throw new Error('共享商品任务编号无效');
+    try {
+      return await this.request(`/api/tables/${this.tableId}/submit`, {method:'POST',body:JSON.stringify(normalizeSourceInput(input))});
+    } catch (error) {
+      if (error.status===404 && error.message==='接口不存在') throw new Error('共享选品表服务需要更新，更新后可用原链接继续');
+      throw error;
+    }
+  }
+  async updateThumbnail(rowId, {taskId, sourceUrl, jpeg}) {
+    if (!this.configured() || !TABLE_ID.test(String(rowId || '')) || !TABLE_ID.test(String(taskId || ''))) throw new Error('商品缩略图关联无效');
+    return this.request(`/api/tables/${this.tableId}/thumbnail/${rowId}`, {method:'PUT',body:JSON.stringify({taskId,sourceUrl,jpeg})});
   }
   async restartRow(rowId, { previousTaskId, taskId, ifVersion } = {}) {
     if (!this.configured() || !TABLE_ID.test(String(rowId || '')) || !TABLE_ID.test(String(previousTaskId || '')) || !TABLE_ID.test(String(taskId || '')) || taskId === previousTaskId || !Number.isSafeInteger(Number(ifVersion))) throw new Error('在线任务重新开始参数无效');

@@ -26,7 +26,7 @@
     const validHost=(host,domains)=>(domains||[]).some(domain=>host===domain||host.endsWith('.'+domain));
     const safeImage=(value,platform)=>{
       if(typeof value!=='string'||!value||value.length>4096)return'';
-      try{const url=new URL(value,location.href);if(platform==='e3hui'&&url.protocol==='http:'&&url.hostname.endsWith('.ximgs.net'))url.protocol='https:';if(url.protocol!=='https:'||url.username||url.password||url.port||url.href===location.href||!validHost(url.hostname,imageHosts))return'';if(/(?:qrcode|qr_code|preview_100_100|loading(?:\.s)?\.(?:gif|png)|banner_manage)/i.test(url.href))return'';if(!/\.(?:jpe?g|png|webp|gif|avif)(?:$|[?#])/i.test(url.pathname+url.search)&&!/\/(?:img|image|pic|photo)\//i.test(url.pathname))return'';return url.href;}catch{return'';}
+      try{const url=new URL(value,location.href);if(platform==='e3hui'&&url.protocol==='http:'&&url.hostname.endsWith('.ximgs.net'))url.protocol='https:';if(url.protocol!=='https:'||url.username||url.password||url.port||url.href===location.href||!validHost(url.hostname,imageHosts))return'';if(/(?:qrcode|qr_code|preview_100_100|loading(?:\.s)?\.(?:gif|png)|banner_manage)/i.test(url.href))return'';if(!/\.(?:jpe?g|png|webp|gif|avif)(?:$|[?#])/i.test(url.pathname+url.search)&&!/\/(?:img|image|pic|photo)\//i.test(url.pathname))return'';if(platform==='qcc'&&/^(?:pics|g\d+)\.17qcc\.com$/.test(url.hostname))url.searchParams.delete('x-oss-process');return url.href;}catch{return'';}
     };
     const imageList=(selector,attributes,platform)=>{const output=[];for(const node of document.querySelectorAll(selector))for(const attribute of attributes){const image=safeImage(node.getAttribute(attribute),platform);if(image&&!output.includes(image))output.push(image);}return output;};
     const rowsToAttributes=rows=>{const output={};for(const row of rows){const match=clean(row).match(/^([^:：]{1,40})\s*[:：]\s*(.{1,300})$/);if(match&&!output[match[1]])output[match[1]]=match[2];}return output;};
@@ -58,11 +58,12 @@
         for(const node of nodes){const candidates=['data-original','data-src','lazyload','data-url','src'].map(key=>node.getAttribute(key)).filter(Boolean),found=candidates.map(value=>safeImage(value,'zwd')).find(Boolean);if(found)detailImages.push(found);else if(candidates.some(value=>/preview_100_100|loading/i.test(value)))placeholders++;}
         detailImages=unique(detailImages);colorImages=imageList('[class*="index-introSkuWrapper-"] img',['data-original','data-src','src'],'zwd');
       }else if(platform==='qcc'){
-        const rows=Array.from(document.querySelectorAll('.pro_att li')).map(read).filter(Boolean),map=rowsToAttributes(rows);attributes.push(...rows);title=firstText(['.toptitle','[class*="toptitle"]'])||title;sku=map['产品货号']||map['货号']||sku;shopName=firstText(['.shop-info a.link','.shop-info .link'])||shopName;
+        const rows=Array.from(document.querySelectorAll('.pro_att li')).map(readProperty).filter(Boolean),map=rowsToAttributes(rows);attributes.push(...rows);title=firstText(['.toptitle','[class*="toptitle"]'])||title;sku=map['产品货号']||map['货号']||sku;shopName=firstText(['.shop-info a.link','.shop-info .link'])||shopName;
         priceTiers=Array.from(document.querySelectorAll('.price_detail dd')).map(row=>({price:Number(read(row.querySelector('.pri_de_price')).replace(/[^\d.]/g,''))||null,quantity:read(row.querySelector('.pri_de_num'))})).filter(row=>row.price);price=priceTiers[0]?.price||price;priceType=priceTiers.length>1?'tiered':'supply';
-        colors=unique(Array.from(document.querySelectorAll('.J_clr a[title],.J_clr a')).map(node=>node.getAttribute('title')||read(node)));if(!colors.length)colors=splitValues(map['颜色分类']||map['颜色']);sizes=unique(Array.from(document.querySelectorAll('.pro_size_item .size_name')).map(read));
-        mainImages=unique([...mainImages,...imageList('.picsize a[data-big]',['data-big'],'qcc')]);const rootImages=document.querySelector('.pro_detail'),nodes=rootImages?Array.from(rootImages.querySelectorAll('img')).filter(productImageNode):[];detailImageNodes=nodes.length;
-        for(const node of nodes){const value=node.getAttribute('lazyload')||node.getAttribute('data-original')||node.getAttribute('data-src')||node.getAttribute('src'),image=safeImage(value,'qcc');if(image)detailImages.push(image);else if(/loading/i.test(value||''))placeholders++;}detailImages=unique(detailImages);
+        colors=unique(Array.from(document.querySelectorAll('.pro_color li a,.J_clr a')).map(node=>node.getAttribute('title')||read(node)));if(!colors.length)colors=splitValues(map['颜色分类']||map['颜色']);sizes=unique([...Array.from(document.querySelectorAll('.pro_size_item .size_name')).map(read),...splitValues(map['尺码']||map['尺寸'])]);
+        address=read(document.querySelector('#logistics .addrs')).replace(/^发货地\s*[:：]?\s*/,'')||address;
+        mainImages=unique([...mainImages,...imageList('.picsize a[data-big]',['data-big'],'qcc')]);const rootImages=document.querySelector('.pro_att_img')||document.querySelector('.pro_detail'),nodes=rootImages?Array.from(rootImages.querySelectorAll('.pro_img img, img')).filter(productImageNode):[];detailImageNodes=nodes.length;
+        for(const node of nodes){const values=['lazyload','data-original','data-src','data-lazyload','src'].map(key=>node.getAttribute(key)).filter(Boolean),image=values.map(value=>safeImage(value,'qcc')).find(Boolean);if(image)detailImages.push(image);else placeholders++;}detailImages=unique(detailImages);
       }else if(platform==='e3hui'){
         const rows=Array.from(document.querySelectorAll('.details-attribute-list .details-attribute-item')).map(read).filter(Boolean),map=rowsToAttributes(rows);attributes.push(...rows);title=firstText(['.art-title','.product-title','h1'])||base.title;
         const article=firstText(['.art-num-text']);sku=article.includes('&')?article.slice(article.indexOf('&')+1).split(/[\s-]/,1)[0]:sku;shopName=firstText(['.supplier-name a','.supplier-name'])||shopName;
@@ -71,17 +72,30 @@
         const rootImages=document.querySelector('.product-details-content'),nodes=rootImages?Array.from(rootImages.querySelectorAll('img')).filter(productImageNode):[];detailImageNodes=nodes.length;
         for(const node of nodes){const value=node.getAttribute('data-url')||node.getAttribute('data-original')||node.getAttribute('data-src')||node.getAttribute('src'),image=safeImage(value,'e3hui');if(image)detailImages.push(image);else if(/loading/i.test(value||''))placeholders++;}detailImages=unique(detailImages);
       }
+      // Associate a swatch only with its own SKU label, never with gallery order.
+      const swatchSelectors={wsy:'#J_TSaleProp a',qcc:'.pro_color li a,.J_clr a',zwd:'[class*="index-introSkuWrapper-"] [title]',e3hui:'.sku-wrap .sku-warp-li[data-color]'};
+      const colorOptions=[];
+      for(const node of document.querySelectorAll(swatchSelectors[platform]||':not(*)')){
+        if(!productImageNode(node))continue;
+        const name=clean(node.getAttribute('data-color')||node.getAttribute('title')||read(node));if(!colors.includes(name))continue;
+        const img=node.querySelector('img'),style=node.getAttribute('style')||node.querySelector('[style*="background"]')?.getAttribute('style')||'',background=style.match(/url\(["']?([^"')]+)["']?\)/i)?.[1];
+        const image=[node.getAttribute('data-big'),node.getAttribute('data-img'),...['data-zoom-image','data-original','data-src','data-id','src'].map(key=>img?.getAttribute(key)),background].map(value=>safeImage(value,platform)).find(Boolean)||'';
+        colorOptions.push({name,image});if(image)colorImages.push(image);
+      }
+      colorImages=unique(colorImages);
       const allImages=unique([...mainImages,...colorImages,...detailImages]).slice(0,60),missingFields=[];
       if(!title)missingFields.push('title');if(!sku)missingFields.push('sku');if(!shopName)missingFields.push('shopName');if(!(price>0))missingFields.push('price');if(!colors.length)missingFields.push('colors');if(!sizes.length)missingFields.push('sizes');if(!mainImages.length)missingFields.push('mainImage');
-      const imageCoverage={detailNodes:detailImageNodes,detailImages:detailImages.length,placeholders,complete:detailImageNodes===0||placeholders===0&&detailImages.length>=detailImageNodes};if(detailImageNodes&&!imageCoverage.complete)missingFields.push('detailImages');
+      const imageCoverage={detailNodes:detailImageNodes,detailImages:detailImages.length,placeholders,complete:platform==='qcc'?detailImageNodes>0&&placeholders===0:detailImageNodes===0||placeholders===0&&detailImages.length>=detailImageNodes};if(!imageCoverage.complete)missingFields.push('detailImages');
+      if(platform==='qcc'&&!document.querySelector('.pro_att li'))missingFields.push('attributes');
       const pageRole=base.pageRole==='supplier'?'supplier':'source',required=pageRole==='supplier'?['title','sku','shopName','price','colors','sizes','mainImage']:['title','mainImage'];
-      const quality={state:required.every(field=>!missingFields.includes(field))&&imageCoverage.complete?'complete':'partial',pageRole,missingFields,imageCoverage};
-      return{...base,url:location.href,title,sku:clean(sku).slice(0,200),shopName:clean(shopName).slice(0,300),boothName:clean(boothName).slice(0,300),address:clean(address).slice(0,200),price:Number.isFinite(price)&&price>0?price:null,priceType,resaleFloor,priceTiers,colors,sizes,attributes:unique(attributes).slice(0,80),images:allImages,imageGroups:{main:mainImages.slice(0,20),colors:colorImages.slice(0,20),details:detailImages.slice(0,40)},quality,visibleText:clean(document.body?.innerText).slice(0,40000)};
+      const quality={state:required.every(field=>!missingFields.includes(field))&&imageCoverage.complete&&!missingFields.includes('attributes')?'complete':'partial',pageRole,missingFields,imageCoverage};
+      return{...base,url:location.href,title,sku:clean(sku).slice(0,200),shopName:clean(shopName).slice(0,300),boothName:clean(boothName).slice(0,300),address:clean(address).slice(0,200),price:Number.isFinite(price)&&price>0?price:null,priceType,resaleFloor,priceTiers,colors,colorOptions:colorOptions.slice(0,80),sizes,attributes:unique(attributes).slice(0,80),images:allImages,imageGroups:{main:mainImages.slice(0,20),colors:colorImages.slice(0,20),details:detailImages.slice(0,40)},quality,visibleText:clean(document.body?.innerText).slice(0,40000)};
     };
-    if(location.protocol!=='https:'||!validHost(location.hostname,hostMap[input.platform]))return{error:'商品页面跳转到其他站点，请检查登录或链接'};
+    if(location.protocol!=='https:'||location.port||!validHost(location.hostname,hostMap[input.platform]))return{error:'商品页面跳转到其他站点或不支持的地址，请检查插件打开的页面'};
     const body=clean(document.body?.innerText).slice(0,40000);
-    if([...document.querySelectorAll('input[type=password]')].some(visible))return{error:'平台需要登录，请在浏览器登录后重试',tag:'需要平台登录'};
-    if([...document.querySelectorAll('iframe')].some(node=>visible(node)&&/captcha|verify|punish/i.test(node.src))||(/访问受限|请完成安全验证|拖动滑块|访问过于频繁/.test(body)&&body.length<2000))return{error:'平台要求安全验证，请在浏览器完成验证后重试',tag:'需要平台验证'};
+    const loginPage=/(?:^|[/.\-_])(?:login|signin|passport)(?:[/.\-_]|$)/i.test(location.hostname+location.pathname)||location.hostname==='sso.e3hui.cn';
+    if(loginPage||[...document.querySelectorAll('input[type=password]')].some(visible))return{error:'平台需要登录，请在插件打开的页面完成登录后重试',tag:'需要平台登录'};
+    if([...document.querySelectorAll('iframe')].some(node=>visible(node)&&/captcha|verify|punish/i.test(node.src))||(/访问受限|请完成安全验证|拖动滑块|访问过于频繁/.test(body)&&body.length<2000))return{error:'平台要求安全验证，请在插件打开的页面完成验证后重试',tag:'需要平台验证'};
     const products=[];
     function visit(value,depth=0){if(!value||depth>10)return;if(Array.isArray(value)){for(const row of value)visit(row,depth+1);return;}if(typeof value!=='object')return;if([value['@type']].flat().some(type=>/^(Product|ProductGroup)$/i.test(String(type))))products.push(value);if(value['@graph'])visit(value['@graph'],depth+1);}
     for(const script of document.querySelectorAll('script[type="application/ld+json"]'))if((script.textContent||'').length<500000)try{visit(JSON.parse(script.textContent));}catch{}
@@ -141,24 +155,40 @@
     const price=Number(offer.price);
     const address=clean(body.match(/发货地\s*[:：]?\s*([^\n\r]{2,50}?)(?=\s*(?:全国|运费|上架时间|浏览量|$))/)?.[1]||'').slice(0,200);
     const base={url:location.href,title,sku:clean(product.sku||product.mpn||'').slice(0,200),shopName,address,price:Number.isFinite(price)&&price>0?price:null,description,attributes:unique(attributes),images:unique(input.platform==='taobao'?[...taobaoImages,...productImages]:productImages).slice(0,60),visibleText:body,salesText:(body.match(/(?:已售|总销量|销量|月售)\s*[\d.,万千+]+\s*(?:件|笔)?|[\d.,万千+]+\s*人(?:付款|购买)/)||[])[0]||'',productId:new URL(location.href).searchParams.get('id')||'',collectedAt:new Date().toISOString(),pageRole:input.pageRole};
-    if(supplierPlatforms.has(input.platform))return detailsResult(input.platform,base);
-    return{...base,quality:{state:base.title&&base.images.length?'complete':'partial',pageRole:input.pageRole||'source',missingFields:[!base.title?'title':'',!base.images.length?'mainImage':''].filter(Boolean),imageCoverage:{detailNodes:0,detailImages:0,placeholders:0,complete:true}}};
+    const result=supplierPlatforms.has(input.platform)?detailsResult(input.platform,base)
+      :{...base,quality:{state:base.title&&base.images.length?'complete':'partial',pageRole:input.pageRole||'source',missingFields:[!base.title?'title':'',!base.images.length?'mainImage':''].filter(Boolean),imageCoverage:{detailNodes:0,detailImages:0,placeholders:0,complete:true}}};
+    if(input.preview){
+      const {url,title,sku,shopName,price,priceType,address,images,imageGroups,salesText}=result;
+      return {url,title,sku,shopName,price,priceType,address,images,imageGroups,salesText,
+        detailImagesLoaded:result.quality.imageCoverage.complete};
+    }
+    return result;
   }
   async function expandBuyerPage(input={}){
     const supplierPlatforms=new Set(['wsy','zwd','qcc','e3hui']),hostMap={wsy:['wsy.com'],zwd:['17zwd.com'],qcc:['17qcc.com'],e3hui:['e3hui.com','e3hui.cn']};
     const validHost=(host,domains)=>(domains||[]).some(domain=>host===domain||host.endsWith('.'+domain));
     if(!supplierPlatforms.has(input.platform)||location.protocol!=='https:'||!validHost(location.hostname,hostMap[input.platform]))return{visited:0};
-    const selector={wsy:'#J_DivItemDesc img',zwd:'[class*="index-detailWrapper-"] img',qcc:'.pro_detail img',e3hui:'.product-details-content img'}[input.platform];
-    const nodes=Array.from(document.querySelectorAll(selector)).slice(0,120);
+    const selector={wsy:'#J_DivItemDesc img',zwd:'[class*="index-detailWrapper-"] img',qcc:'.pro_att_img .pro_img img',e3hui:'.product-details-content img'}[input.platform];
+    let nodes=Array.from(document.querySelectorAll(selector)).slice(0,120);
     const original=window.scrollY;
-    let visited=0;
+    let visited=0;const seen=new Set();
     try{
-      for(const node of nodes){
-        const state=node.getBoundingClientRect();
-        if(state.top<0||state.top>innerHeight)node.scrollIntoView({block:'center',behavior:'instant'});
-        visited++;
-        await new Promise(resolve=>setTimeout(resolve,80));
-      }
+      const started=Date.now();let stable=0,previous='';
+      do{
+        nodes=Array.from(document.querySelectorAll(selector)).slice(0,120);
+        if(input.platform==='qcc'&&!nodes.length)document.querySelector('.pro_att_img,.pro_detail')?.scrollIntoView({block:'start',behavior:'instant'});
+        for(const node of nodes){
+          if(seen.has(node))continue;seen.add(node);
+          const state=node.getBoundingClientRect();
+          if(state.top<0||state.top>innerHeight)node.scrollIntoView({block:'center',behavior:'instant'});
+          visited++;await new Promise(resolve=>setTimeout(resolve,80));
+        }
+        if(input.platform!=='qcc')break;
+        const signature=nodes.map(node=>['src','lazyload','data-original','data-src'].map(key=>node.getAttribute(key)||'').join('|')).join('\n')+'|'+(document.querySelector('.pro_att')?.textContent||'');
+        stable=nodes.length&&signature===previous?stable+1:0;previous=signature;
+        if(stable>=3&&Date.now()-started>=1800)break;
+        await new Promise(resolve=>setTimeout(resolve,300));
+      }while(Date.now()-started<7000);
     }finally{window.scrollTo(0,original);}
     return{visited,discovered:nodes.length};
   }

@@ -4,6 +4,8 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const review = require('../review');
 const sales = require('../taobao-sales');
+const supplierSearch = require('./supplier-search');
+const candidatePolicy=require('../candidate-policy');
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_CANDIDATES = 500;
@@ -28,7 +30,7 @@ function safeItem(item) {
     saving: item.saving != null && item.saving !== '' && Number.isFinite(Number(item.saving)) ? Number(item.saving) : null,
     imageUrl: safeUrl(item.imageUrl), detailUrl: safeUrl(item.detailUrl),
     shopName: String(item.shopName || '').slice(0, 500), supplierId: String(item.supplierId || '').slice(0, 200),
-    address: String(item.address || '').slice(0, 500), goodsMatch: item.goodsMatch === true,
+    address: String(item.address || item.shippingAddress || item.deliveryAddress || item.location || '').slice(0, 500), goodsMatch: item.goodsMatch === true,
     platformTags: Array.isArray(item.platformTags) ? [...new Set(item.platformTags.filter(tag => ['新品', '共享仓', '自营仓', '云仓闪发', '工厂直供', '闪电发货'].includes(tag)))] : [],
     searchGroup: ['accurate', 'similar'].includes(item.searchGroup) ? item.searchGroup : '',
     dataSource: ['qcc_api', 'qcc_template'].includes(item.dataSource) ? item.dataSource : ''
@@ -69,18 +71,21 @@ function safePlatformSearches(input) {
   return [...unique.values()];
 }
 const retryableItem = item => !item.visualComparison;
+const autoRetryableItem = (job,item,index) => retryableItem(item)&&index>=(Number.isInteger(job.compareFromIndex)?job.compareFromIndex:0);
 function resetRetryItem(item) {
   const copy = { ...item };
   for (const key of Object.keys(copy)) if (key.startsWith('imageSimilarity') || key === 'imageEvidence' || key === 'visualComparison' || key === 'humanReview') delete copy[key];
   return copy;
 }
 
-function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token: pairingToken, expectedExtensionVersion = '', processJob, canProcess = () => true, canAccess = () => true, getVisionStatus = () => ({ configured: false }), getPlatformCredential = () => null, onProductSearchAccepted = async () => {}, onTaobaoSearchResults = async () => {}, onTaobaoSearchFailed = async () => {}, onBuyerBrowserResult = async()=>{} }) {
+function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token: pairingToken, expectedExtensionVersion = '', processJob, canProcess = () => true, canAccess = () => true, getVisionStatus = () => ({ configured: false }), getPlatformCredential = () => null, onProductSearchAccepted = async () => {}, onTaobaoSearchResults = async () => {}, onTaobaoSearchFailed = async () => {}, onBuyerBrowserResult = async()=>{}, validateBuyerCommand=async()=>{},getCandidatePolicy=()=>candidatePolicy.unrestricted(),getCandidateRestriction=(item)=>candidatePolicy.restriction(item,getCandidatePolicy()),getJobDeletionReason=()=>'' }) {
   if (!dataDir) throw new Error('dataDir is required');
   if (pairingToken !== undefined && (typeof pairingToken !== 'string' || !/^[a-f0-9]{64}$/.test(pairingToken))) throw new Error('长期配对码必须是64位十六进制字符串');
   const token = pairingToken || crypto.randomBytes(32).toString('hex');
   const jobs = new Map();
   const browserCommands = new Map();
+  const browserInspections = new Map();
+  let inspectionSeenAt = 0;
   const retryRequests = new Map();
   const maxStoredJobs = 10;
   let server;
@@ -125,11 +130,20 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
     });
     return saveQueue;
   };
+  const itemVisible=(item,job)=>!getCandidateRestriction(item,job)?.reason;
+  const eligibleRetry=(job,item,index)=>itemVisible(item,job)&&autoRetryableItem(job,item,index);
+  const assertCandidateVisible=(item,job)=>{const reason=getCandidateRestriction(item,job)?.reason;if(reason)throw new Error(reason);};
   const publicJob = job => {
     const { query, ...visible } = job;
     const threshold = review.exclusionThreshold(job.items);
-    return { ...visible, reviewMode: review.mode(job.reviewMode), reviewSummary: review.summary(job.items, job.reviewMode), minimumScore: threshold,
-      items: job.items.map(item => ({ ...item, finalVerdict: review.effective(item, job.reviewMode), finalScore: review.effectiveScore(item, job.reviewMode), reviewStatus: review.status(item, job.reviewMode), scoreExcluded: review.belowThreshold(item, threshold), rankingScore: review.rankingScore(item) })) };
+    const mode=job.buyerTaskId?'manual':review.mode(job.reviewMode);
+    const items=job.items.map(item=>{
+      const restriction=getCandidateRestriction(item,job);
+      return {...item,candidateBlockedReason:restriction?.reason||'',candidateHangzhouStatus:restriction?.hangzhou||'',finalVerdict:review.effective(item,mode),finalScore:review.effectiveScore(item,mode),reviewStatus:review.status(item,mode),scoreExcluded:review.belowThreshold(item,threshold),rankingScore:review.rankingScore(item)};
+    });
+    const shown=items.filter(item=>!item.candidateBlockedReason);
+    const pendingLocationCount=items.filter(item=>item.candidateHangzhouStatus==='pending').length;
+    return { ...visible,deletionBlockedReason:getJobDeletionReason(job), reviewMode: mode, reviewSummary: review.summary(shown, mode), filteredCount:items.length-shown.length-pendingLocationCount,pendingLocationCount, visibleTotal:shown.length, minimumScore: threshold, items };
   };
   const allowedProductImage = (host, platform) => {
     const domains = { wsy: ['wsy.com'], zwd: ['17zwd.com'], qcc: ['17qcc.com', 'ecombdimg.com'], e3hui: ['e3hui.com', 'e3hui.cn', 'ximgs.net'], taobao: ['alicdn.com','taobaocdn.com','tbcdn.cn'] }[platform] || [];
@@ -149,7 +163,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
   const snapshot = () => ({ host, port: server?.address()?.port ?? port, token, taobaoPaused,lastBrowserSeen,browserClient:browserClient(), vision: getVisionStatus(), jobs: [...jobs.values()].map(publicJob), browserCommands: [...browserCommands.values()].map(publicCommand) });
   const publicCommand = command => {
     const { imageData, ...visible } = command;
-    return { ...visible };
+    return { ...visible,...(command.kind==='buyer-supplier-search'?{candidateFilters:getCandidatePolicy()}:{}) };
   };
   const saveBrowserCommands = () => {
     const operation = browserSaveQueue.catch(() => {}).then(async () => {
@@ -196,7 +210,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
     return publicJob(job);
   };
   const queueRetry = async (job, automatic) => {
-    const pending = job.items.filter(retryableItem).length;
+    const pending = job.items.filter((item,index)=>eligibleRetry(job,item,index)).length;
     if (!pending) return null;
     const compared = job.items.length - pending, now = new Date().toISOString();
     const autoRetryCount = automatic ? (Number.isInteger(job.autoRetryCount) ? job.autoRetryCount : 0) + 1 : 0;
@@ -206,7 +220,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
       retryCount: (Number.isInteger(job.retryCount) ? job.retryCount : 0) + 1,
       lastRetryAt: now, ...(automatic ? { lastAutoRetryAt: now } : {}),
       completed: compared, compared, failed: 0, notStarted: pending, progress: Math.floor(compared * 100 / job.items.length),
-      items: job.items.map(item => retryableItem(item) ? resetRetryItem(item) : item), updatedAt: now
+      items: job.items.map((item,index) => eligibleRetry(job,item,index) ? resetRetryItem(item) : item), updatedAt: now
     };
     jobs.set(job.id, next);
     try { await save(); } catch (error) { jobs.set(job.id, job); throw error; }
@@ -245,6 +259,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
         historyPaths(id);
         const job = jobs.get(id);
         if (!job) throw new Error('任务记录已变化，请刷新后重新选择');
+        const linkedReason=getJobDeletionReason(job);if(linkedReason)throw Error(linkedReason);
         if (['queued', 'processing'].includes(job.status)) throw new Error('排队或识别中的任务不能删除，请等待结束后再操作');
         if ([...browserCommands.values()].some(command => command.kind === 'product-details' && command.jobId === id && ['queued', 'claimed'].includes(command.status))) throw new Error('商品详情正在等待浏览器采集，暂不能删除该任务');
         return job;
@@ -270,7 +285,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
   };
   async function trimJobs(keepId) {
     while (jobs.size > maxStoredJobs) {
-      const oldest = [...jobs.values()].find(item => item.id !== keepId && !['processing', 'queued'].includes(item.status)
+      const oldest = [...jobs.values()].find(item => item.id !== keepId && !getJobDeletionReason(item) && !['processing', 'queued'].includes(item.status)
         && ![...browserCommands.values()].some(command => command.kind === 'product-details' && command.jobId === item.id && ['queued', 'claimed'].includes(command.status)));
       if (!oldest) break;
       jobs.delete(oldest.id);
@@ -296,10 +311,10 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
           const current = jobs.get(job.id);
           if (current?.status === 'processing' && !returnedPartial) await update(job.id, { status: 'complete' });
           const finished = jobs.get(job.id);
-          if (returnedPartial && finished?.items.some(retryableItem) && (finished.autoRetryCount || 0) < 3 && canProcess()) {
+          if (returnedPartial && finished?.items.some((item,index)=>eligibleRetry(finished,item,index)) && (finished.autoRetryCount || 0) < 3 && canProcess()) {
             await queueRetry(finished, true);
-          } else if (returnedPartial && finished?.items.some(retryableItem) && (finished.autoRetryCount || 0) >= 3) {
-            const pending = finished.items.filter(retryableItem).length;
+          } else if (returnedPartial && finished?.items.some((item,index)=>eligibleRetry(finished,item,index)) && (finished.autoRetryCount || 0) >= 3) {
+            const pending = finished.items.filter((item,index)=>eligibleRetry(finished,item,index)).length;
             await update(job.id, { status: 'partial', error: `自动重试 3 次后仍有 ${pending} 条候选未完成；点击“重试未识别候选”可再自动重试 3 次` });
           } else if (returnedPartial) {
             await update(job.id, { status: 'partial' });
@@ -337,9 +352,10 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
     const url = new URL(request.url, `http://${host}`);
     if (request.method === 'POST' && url.pathname === '/v1/pair') {
       if (!authorized(request)) return send(response, 401, { ok: false, error: 'pairing_failed：本地配对码不正确' });
-      return send(response, 200, { ok: true, app: 'ProductComparisonDesktop', vision: getVisionStatus() });
+      return send(response, 200, { ok: true, app: 'ProductComparisonDesktop', vision: getVisionStatus(),candidateFilters:getCandidatePolicy() });
     }
     if (!authorized(request)) return send(response, 401, { ok: false, error: 'unauthorized：请先配对本地桌面应用' });
+    if(request.method==='GET'&&url.pathname==='/v1/candidate-policy')return send(response,200,{ok:true,candidateFilters:getCandidatePolicy()});
     const platformCredential = request.method === 'POST' && url.pathname.match(/^\/v1\/platform-credentials\/(wsy|zwd|qcc|e3hui)$/);
     if (platformCredential) {
       if (!/^chrome-extension:\/\/[a-p]{32}$/.test(String(request.headers.origin || ''))) return send(response, 403, { ok: false, error: '仅配对浏览器插件可取用平台账号' });
@@ -388,7 +404,22 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
       recordBrowser(request);
       const now = Date.now();
       const ready=!expectedExtensionVersion||browserClient().state==='ready';
-      const command = [...browserCommands.values()].find(item => (ready||!['buyer-source','buyer-supplier-search'].includes(item.kind)) && !(taobaoPaused && item.kind==='taobao-image-search') && (item.status === 'queued' || item.status === 'claimed' && now - Date.parse(item.claimedAt) > 120000));
+      if (ready && url.searchParams.get('inspection') === '1') {
+        inspectionSeenAt = now;
+        const inspection = [...browserInspections.values()].find(entry => !entry.claimed);
+        if (inspection) {
+          inspection.claimed = true;
+          return send(response, 200, {ok:true, command:inspection.command});
+        }
+      }
+      let command,changed=false;
+      for(const item of browserCommands.values()){
+        if(!(ready||!['buyer-source','buyer-supplier-search'].includes(item.kind))||taobaoPaused&&item.kind==='taobao-image-search'||!(item.status==='queued'||item.status==='claimed'&&now-Date.parse(item.claimedAt)>120000))continue;
+        try{if(item.kind==='product-details')review.assertSupplierCollection(jobs.get(item.jobId)?.items?.[item.itemIndex]);if(item.kind==='buyer-source')await validateBuyerCommand(publicCommand(item));}
+        catch(error){item.status='failed';item.error=String(error.message||error).slice(0,240);item.completedAt=new Date(now).toISOString();changed=true;continue;}
+        command=item;break;
+      }
+      if(changed)await saveBrowserCommands();
       if (!command) return send(response, 200, { ok: true, command: null });
       command.status = 'claimed'; command.claimedAt = new Date(now).toISOString(); command.attempts++;
       await saveBrowserCommands();
@@ -399,6 +430,15 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
       recordBrowser(request);
       let input;
       try { input = await readJson(request); } catch (error) { return send(response, error.status || 400, { ok: false, error: error.message }); }
+      const inspection = browserInspections.get(commandAck[1]);
+      if (inspection?.claimed) {
+        if (input.status === 'accepted' && input.result && typeof input.result === 'object' && !Array.isArray(input.result)) {
+          inspection.finish(null,input.result);
+        } else {
+          inspection.finish(new Error('配对浏览器未能完成只读检查，请打开对应网站后重试'));
+        }
+        return send(response, 200, {ok:true});
+      }
       const command = browserCommands.get(commandAck[1]);
       if (!command) return send(response, 404, { ok: false, error: 'browser_command_not_found：浏览器任务不存在' });
       if (!['accepted', 'failed'].includes(input.status)) return send(response, 400, { ok: false, error: 'invalid_command_status：浏览器任务状态无效' });
@@ -440,6 +480,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
           priceTiers: (Array.isArray(result.priceTiers) ? result.priceTiers : []).slice(0, 40).map(row => ({ price: Number.isFinite(Number(row?.price)) ? Number(row.price) : null, quantity: String(row?.quantity || '').slice(0, 100) })).filter(row => row.price > 0),
           resaleFloor: Number.isFinite(Number(result.resaleFloor)) && Number(result.resaleFloor) > 0 ? Number(result.resaleFloor) : null,
           colors: (Array.isArray(result.colors) ? result.colors : []).slice(0, 80).map(value => String(value).slice(0, 100)),
+          colorOptions: (Array.isArray(result.colorOptions)?result.colorOptions:[]).slice(0,80).filter(row=>row&&typeof row.name==='string'&&(result.colors||[]).includes(row.name)).map(row=>({name:row.name.slice(0,100),image:images.includes(row.image)?row.image:''})),
           sizes: (Array.isArray(result.sizes) ? result.sizes : []).slice(0, 80).map(value => String(value).slice(0, 100)),
           sku: String(result.sku || '').slice(0, 200), shopName: String(result.shopName || '').slice(0, 300), boothName: String(result.boothName || '').slice(0, 300), address: String(result.address || '').slice(0, 200),
           description: String(result.description || '').slice(0, 6000), attributes: Array.isArray(result.attributes) ? result.attributes.slice(0, 80).map(value => String(value).slice(0, 300)) : [],
@@ -517,14 +558,39 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
 
   return {
     token, snapshot, resume, deleteJobs, enqueueTaobaoSearch,
+    async inspectBrowser(input, signal) {
+      if (closed || !canAccess()) throw new Error('请先登录桌面工作台');
+      signal?.throwIfAborted();
+      if (browserInspections.size >= 4) throw new Error('配对浏览器正在处理网址检查，请稍后重试');
+      return new Promise((resolve,reject)=>{
+        const id = crypto.randomUUID();
+        const finish = (error,result) => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort',abort);
+          browserInspections.delete(id);
+          if (error) reject(error);
+          else resolve(result);
+        };
+        const abort = () => finish(signal.reason || new Error('网址检查已取消'));
+        const timer = setTimeout(() => {
+          const client = browserClient();
+          const reason = client.state !== 'ready' ? client.message
+            : Date.now() - inspectionSeenAt >= 90000 ? '当前插件尚未连接网址检查功能，请更新插件文件、重新加载并打开插件工作台'
+            : '配对浏览器未及时完成检查，请保持插件工作台打开并重试';
+          finish(new Error(reason));
+        },45000);
+        browserInspections.set(id,{command:{...input,id,kind:'buyer-inspect'},finish,claimed:false});
+        signal?.addEventListener('abort',abort,{once:true});
+      });
+    },
     async enqueueTaobaoVerification(taskId){
       if(!/^[\da-f-]{36}$/i.test(taskId||''))throw new Error('淘宝验证任务无效');
       return enqueueBrowserCommand({kind:'taobao-verification',buyerTaskId:taskId});
     },
-    async cancelBuyerTaskCommands(taskId){
+    async cancelBuyerTaskCommands(taskId,reason='本机买手任务已删除'){
       const changed=[];
       for(const command of browserCommands.values())if(command.buyerTaskId===taskId&&['queued','claimed'].includes(command.status)){
-        changed.push([command,{...command}]);Object.assign(command,{status:'failed',error:'本机买手任务已删除',updatedAt:new Date().toISOString()});delete command.imageData;
+        changed.push([command,{...command}]);Object.assign(command,{status:'failed',error:reason,updatedAt:new Date().toISOString()});delete command.imageData;
       }
       try{await saveBrowserCommands();}catch(error){for(const [command,previous] of changed)Object.assign(command,previous);throw error;}
     },
@@ -535,16 +601,22 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
       delete command.imageData;await saveBrowserCommands();return true;
     },
     async enqueueBuyerBrowser(input){
-      const gallerySlot=typeof input.slot==='string'&&/^gallery:\d{1,2}:[a-f0-9]{10}$/.test(input.slot);
+      const supplierRevision=Number.isSafeInteger(input.supplierRevision)&&input.supplierRevision>=0?input.supplierRevision:0;
+      const gallerySlot=typeof input.slot==='string'&&/^gallery:\d{1,3}:[a-f0-9]{10}$/.test(input.slot);
       if(!['buyer-source','buyer-supplier-search'].includes(input.kind)||!/^[\da-f-]{36}$/i.test(input.buyerTaskId||'')||!(['source','supplier','search'].includes(input.slot)||gallerySlot)||gallerySlot&&input.kind!=='buyer-source')throw new Error('自动买手浏览器命令无效');
       if(input.kind==='buyer-source'){
         const url=new URL(input.detailUrl),domains={taobao:['taobao.com','tmall.com'],douyin:['douyin.com','jinritemai.com'],wsy:['wsy.com'],zwd:['17zwd.com'],qcc:['17qcc.com'],e3hui:['e3hui.com','e3hui.cn']}[input.platform]||[];
         if(url.protocol!=='https:'||url.username||url.password||url.port||!domains.some(domain=>url.hostname===domain||url.hostname.endsWith('.'+domain)))throw new Error('自动买手商品链接不属于对应平台');
-        return enqueueBrowserCommand({kind:input.kind,buyerTaskId:input.buyerTaskId,slot:input.slot,platform:input.platform,detailUrl:url.href});
+        await validateBuyerCommand(input);
+        return enqueueBrowserCommand({kind:input.kind,buyerTaskId:input.buyerTaskId,slot:input.slot,platform:input.platform,detailUrl:url.href,supplierRevision});
       }
       if(!dataImage(input.imageData))throw new Error('自动买手搜索图片无效');
       const searchMode=input.searchMode==='detail'?'detail':'top';
-      return enqueueBrowserCommand({kind:input.kind,buyerTaskId:input.buyerTaskId,slot:'search',searchMode,imageData:input.imageData});
+      const platforms=candidatePolicy.enabledPlatforms(supplierSearch.selectedPlatforms(input.platforms),getCandidatePolicy()),searchRequestId=input.searchRequestId||'';
+      if(!platforms.length)throw new Error('所选平台均已在设置中隐藏，请先调整候选过滤');
+      if(searchRequestId&&!/^[\da-f-]{36}$/i.test(searchRequestId))throw new Error('平台补搜请求编号无效');
+      if(searchRequestId&&!Array.isArray(input.platforms))throw new Error('平台补搜必须指定网站范围');
+      return enqueueBrowserCommand({kind:input.kind,buyerTaskId:input.buyerTaskId,slot:'search',searchMode,platforms,searchRequestId,imageData:input.imageData,supplierRevision});
     },
     async resumeTaobaoSearch() { if(closed||!canAccess())throw new Error('请先登录桌面工作台');taobaoPaused=false;await saveBrowserCommands();return snapshot(); },
     async pauseTaobaoSearch() { if(closed||!canAccess())throw new Error('请先登录桌面工作台');taobaoPaused=true;await saveBrowserCommands();return snapshot(); },
@@ -593,10 +665,38 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
         resume();return publicJob(job);
       } finally {pendingAdmissions--;}
     },
+    appendBuyerComparison(id,input){
+      const request=historyQueue.catch(()=>{}).then(async()=>{
+        if(closed||!canAccess())throw new Error('请先登录桌面工作台');
+        const previous=jobs.get(id);
+        if(!previous||previous.buyerTaskId!==input.buyerTaskId||previous.items.some(item=>!supplierSearch.platforms.includes(item.platform)))throw new Error('供应商比对批次与当前商品不一致');
+        if(['queued','processing'].includes(previous.status))return publicJob(previous);
+        if(!Array.isArray(input.items)||input.items.length>500)throw new Error('补搜候选数量无效');
+        const sanitized=input.items.map(safeItem);
+        for(const item of sanitized){const source=require('./buyer-links').sourceLink(item.detailUrl);if(!source||source.sourceType!==item.platform||!supplierSearch.platforms.includes(item.platform)||!item.imageUrl)throw new Error('补搜候选地址或平台无效');}
+        const items=supplierSearch.mergeCandidates(previous.items,sanitized),added=items.length-previous.items.length;
+        if(added&&!canProcess())throw new Error('新增候选需要配置视觉模型后识别');
+        const metadata={platformSearches:safePlatformSearches(input.platformSearches),searchIssues:safeSearchIssues(input.searchIssues)};
+        if(!added&&JSON.stringify(metadata.platformSearches)===JSON.stringify(previous.platformSearches)&&JSON.stringify(metadata.searchIssues)===JSON.stringify(previous.searchIssues))return publicJob(previous);
+        if(added&&[...jobs.values()].filter(job=>['queued','processing'].includes(job.status)).length+pendingAdmissions>=maxStoredJobs)throw new Error('桌面队列已有10个进行中任务，请等待完成后继续');
+        const next={...previous,...metadata,items,total:items.length,updatedAt:new Date().toISOString(),...(added?{status:'queued',compareFromIndex:previous.items.length,autoRetryCount:0,error:'',inFlight:[]}:{} )};
+        jobs.set(id,next);try{await save();}catch(error){jobs.set(id,previous);throw error;}
+        if(added)resume();return publicJob(next);
+      });
+      historyQueue=request.catch(()=>{});return request;
+    },
+    async updateBuyerCandidateAddress(taskId,platform,detailUrl,address){
+      if(typeof address!=='string'||!address.trim())return;
+      const previous=[];
+      for(const job of jobs.values())if(job.buyerTaskId===taskId){const items=job.items.map(item=>item.platform===platform&&item.detailUrl===detailUrl?{...item,address:address.trim().slice(0,500)}:item);if(items.some((item,index)=>item!==job.items[index])){previous.push([job,job.items]);job.items=items;}}
+      try{if(previous.length)await save();}catch(error){for(const[job,items]of previous)job.items=items;throw error;}
+    },
     async enqueueDetails(jobId, itemIndex) {
       const job = jobs.get(jobId), item = Number.isInteger(itemIndex) ? job?.items[itemIndex] : null;
       if (!job || !item) throw new Error('本地商品不存在');
+    assertCandidateVisible(item,job);
       if (!review.decision(item) || review.decision(item).verdict !== 'likely_same') throw new Error('请先人工确认该商品为疑似同款');
+      review.assertSupplierCollection(item);
       if (item.productDetails) throw new Error('该商品详情已采集');
       if (!item.detailUrl || !item.platform) throw new Error('候选商品缺少详情链接或平台信息');
       let url;
@@ -629,6 +729,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
       const job = jobs.get(id);
       const item = Number.isInteger(index) ? job?.items[index] : null;
       if (!item) throw new Error('本地商品不存在');
+      assertCandidateVisible(item,job);
       const hash = item.imageEvidence?.sha256;
       if (!/^[a-f0-9]{64}$/.test(hash || '')) throw new Error('旧任务未保存送模图片；请使用高清图重新比对后审核');
       let buffer;
@@ -654,11 +755,12 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
       try { await save(); } catch (error) { job.reviewMode = before; job.updatedAt = beforeUpdatedAt; throw error; }
       return publicJob(job);
     },
-    async reviewItem(id, index, input, expectedSignature) {
+    async reviewItem(id, index, input, expectedSignature, { allowHiddenForMigration = false } = {}) {
       const job = jobs.get(id);
       if (!job) throw new Error('本地任务不存在');
       if (['queued', 'processing'].includes(job.status)) throw new Error('请等待本任务模型比对完成后审核');
       const item = Number.isInteger(index) ? job.items[index] : null;
+      if(!allowHiddenForMigration)assertCandidateVisible(item,job);
       if (!item || !review.comparison(item)) throw new Error('商品尚未完成模型比对，不能审核');
       if (expectedSignature !== review.signature(item)) throw new Error('模型结果已变化，请重新打开审核');
       const updated = input ? review.apply(item, input) : { ...item };
@@ -680,8 +782,8 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
         if (['queued', 'processing'].includes(previous.status)) return publicJob(previous);
         const activeRecomparison = [...jobs.values()].find(job => job.retryOf === id && ['queued', 'processing'].includes(job.status));
         if (activeRecomparison) return publicJob(activeRecomparison);
-        const pending = all ? previous.items : previous.items.filter(item => !item.visualComparison);
-        if (!pending.length) throw new Error('没有未完成候选，无需重复调用模型');
+        const pending = previous.items.filter(item=>itemVisible(item,previous)&&(all||!item.visualComparison));
+        if (!pending.length) throw new Error('没有未完成候选（隐藏项不识别），无需重复调用模型');
         if ([...jobs.values()].filter(job => ['queued', 'processing'].includes(job.status)).length + pendingAdmissions >= maxStoredJobs) throw new Error('桌面队列已有10个进行中任务，请等待完成后重试');
         pendingAdmissions++;
         try {
@@ -690,11 +792,11 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
           if (!all) {
             const compared = previous.items.length - pending.length;
             const job = { ...previous, status: 'queued', updatedAt: now, completed: compared, compared, failed: 0,
-              notStarted: pending.length, progress: Math.floor(compared * 100 / previous.items.length),
+              notStarted: pending.length, progress: Math.floor(compared * 100 / previous.items.length),compareFromIndex:0,
               error: '', inFlight: [], query, batchSize: 1, continueOnFailure: true, autoRetryCount: 0,
               manualRetryRounds: (Number.isInteger(previous.manualRetryRounds) ? previous.manualRetryRounds : 0) + 1, lastRetryAt: now,
               retryCount: (Number.isInteger(previous.retryCount) ? previous.retryCount : 0) + 1,
-              items: previous.items.map(item => item.visualComparison ? item : resetRetryItem(item)) };
+              items: previous.items.map(item => item.visualComparison||!itemVisible(item,previous) ? item : resetRetryItem(item)) };
             jobs.set(id, job);
             try { await save(); }
             catch (error) { jobs.set(id, previous); throw error; }
@@ -707,7 +809,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
             ...previous, id: crypto.randomUUID(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
             status: 'queued', progress: 0, completed: 0, compared: 0, failed: 0, notStarted: pending.length,
             total: pending.length, error: '', inFlight: [], query, batchSize: 1, retryOf: id, autoRetryCount: 0, manualRetryRounds: 0, retryCount: 0,
-            items: pending.map(resetRetryItem)
+            items: pending.map(resetRetryItem),compareFromIndex:0
           };
           await fs.mkdir(path.join(dataDir, 'queries'), { recursive: true });
           await fs.writeFile(path.join(dataDir, 'queries', `${job.id}.txt`), query, { encoding: 'utf8', flag: 'wx' });
@@ -765,6 +867,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
     },
     async close() {
       closed = true;
+      for (const entry of browserInspections.values()) entry.finish(new Error('桌面会话已关闭'));
       if (server?.listening) await new Promise(resolve => server.close(resolve));
       await idle;
       await historyQueue;

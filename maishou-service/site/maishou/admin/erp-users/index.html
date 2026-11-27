@@ -16,9 +16,29 @@
       <form id="mapping-form" class="mapping-form">
         <label>TDL 用户<select id="tdl-user" required><option value="">选择已登录过桌面端的 TDL 用户</option></select></label>
         <div class="form-grid"><label>互拓账号<input id="erp-username" required maxlength="160" autocomplete="off"></label><label>互拓密码<input id="erp-password" type="password" maxlength="512" autocomplete="new-password" placeholder="新账号必填；更新时留空保持原密码"></label></div>
-        <p id="mapping-message" class="message" role="status"></p><div class="mapping-actions"><button type="submit">保存账号映射</button><button id="test-mapping" type="button" class="quiet" disabled>检查当前账号连接</button><button id="disable-mapping" type="button" class="quiet" disabled>停用当前映射</button></div>
+        <p id="mapping-message" class="message" role="status"></p>
+        <div class="mapping-actions">
+          <button type="submit">保存账号映射</button>
+          <button id="test-mapping-input" type="button" class="quiet" disabled>测试输入账号</button>
+          <button id="test-mapping" type="button" class="quiet" disabled>检查已保存连接</button>
+          <button id="disable-mapping" type="button" class="quiet" disabled>停用当前映射</button>
+        </div>
       </form>
     </section>
-    <section class="panel"><div class="panel-heading"><div><h2>TDL 用户列表</h2><p>用户首次在桌面端登录后会出现在此处。</p></div></div><div class="table-wrap"><table><thead><tr><th>TDL 用户</th><th>互拓账号</th><th>状态</th><th>最近登录</th><th></th></tr></thead><tbody id="user-table"></tbody></table></div><p id="empty-users" class="empty" hidden>尚无 TDL 用户记录。让买手先登录一次桌面端，然后刷新此页。</p></section>
+    <section class="panel"><div class="panel-heading"><div><h2>TDL 用户列表</h2><p>用户首次在桌面端登录后会出现在此处。</p></div></div><p id="credential-update-result" class="message" role="status"></p><div class="table-wrap"><table><thead><tr><th>TDL 用户</th><th>互拓账号</th><th>状态</th><th>最近登录</th><th></th></tr></thead><tbody id="user-table"></tbody></table></div><p id="empty-users" class="empty" hidden>尚无 TDL 用户记录。让买手先登录一次桌面端，然后刷新此页。</p></section>
+    <dialog id="credential-update-dialog" class="credential-update-dialog" aria-labelledby="credential-update-title">
+      <form id="credential-update-form" class="mapping-form">
+        <h2 id="credential-update-title">修改互拓账号和密码</h2>
+        <p id="credential-update-user" class="subhead"></p>
+        <label>互拓账号（可修改）<input id="credential-update-username" required maxlength="160" autocomplete="username"></label>
+        <label>新互拓密码<input id="credential-update-password" type="password" required maxlength="512" autocomplete="new-password"></label>
+        <p id="credential-update-message" class="message" role="status"></p>
+        <div class="mapping-actions">
+          <button id="cancel-credential-update" type="button" class="quiet">取消</button>
+          <button id="test-credential-update" type="button" class="quiet" disabled>测试连接</button>
+          <button id="save-credential-update" type="submit">验证并保存</button>
+        </div>
+      </form>
+    </dialog>
   </section>
 </main></body></html>

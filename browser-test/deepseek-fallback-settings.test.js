@@ -1,0 +1,31 @@
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path'),os=require('node:os');
+const {_electron}=require('playwright');
+const root=path.resolve(__dirname,'..'),{profileId}=require('../desktop/accounts');
+
+test('互拓资料备用模型：官方Flash预设、独立选择、密钥加密与GPT识图保持',{timeout:30000},async t=>{
+  const temp=await fs.mkdtemp(path.join(os.tmpdir(),'pc-fallback-ui-')),profile=path.join(temp,'profile'),bootstrap=path.join(temp,'main.cjs');let app;
+  t.after(async()=>{await app?.close();await fs.rm(temp,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
+  await fs.writeFile(bootstrap,"const {app}=require('electron');app.setPath('userData',"+JSON.stringify(profile)+");require("+JSON.stringify(path.join(root,'desktop/main.js'))+");");
+  const executable=process.env.PC_QA_EXECUTABLE||path.join(root,'desktop/node_modules/electron/dist/electron.exe'),env={...process.env};delete env.ELECTRON_RUN_AS_NODE;
+  app=await _electron.launch({executablePath:executable,args:process.env.PC_QA_EXECUTABLE?['--user-data-dir='+profile]:[bootstrap],env});
+  const page=await app.firstWindow(),errors=[];page.on('pageerror',error=>errors.push(error.message));
+  await app.context().route('https://**/*',route=>route.abort());
+  const user={id:'fallback-ui-fixture',username:'fallback-fixture',displayName:'备用模型测试'};
+  await app.evaluate((_,user)=>{globalThis.fetch=async(url,options={})=>{const target=String(url);if(target.startsWith('https://wsfile.cn/myladmin/api/auth/'))return Response.json(target.endsWith('/login')?{user,token:'fixture',expiresAt:new Date(Date.now()+3600000).toISOString()}:{user,ok:true});if(target.endsWith('/erp-config/me'))return Response.json({ready:false});throw new Error('隔离验证禁止外网及ERP写入');};},user);
+  await page.locator('#username').fill(user.username);await page.locator('#password').fill('fixture');await page.locator('#loginButton').click();await page.locator('#appShell').waitFor({state:'visible'});
+  await page.locator('#navSettings').click();const before=await page.evaluate(()=>window.desktop.snapshot());
+  await page.locator('#addModel').click();await page.locator('#providerPreset').selectOption('deepseek');
+  assert.equal(await page.locator('#modelCode').inputValue(),'deepseek-flash');assert.equal(await page.locator('#modelEndpoint').inputValue(),'https://api.deepseek.com');assert.equal(await page.locator('#jsonMode').isChecked(),true);
+  await page.locator('#apiKey').fill('fixture-deepseek-secret-not-real');await page.locator('#saveModel').click();await page.locator('#modelDialog').waitFor({state:'hidden'});
+  const current=await page.evaluate(()=>window.desktop.snapshot()),saved=current.catalog.models.find(row=>row.model==='deepseek-flash');assert.ok(saved);assert.equal(saved.hasKey,true);assert.equal(current.catalog.activeId,before.catalog.activeId);assert.doesNotMatch(JSON.stringify(current),/fixture-deepseek-secret-not-real/);
+  await page.locator('#buyerMappingFallbackModel').selectOption(saved.id);
+  await page.waitForFunction(async id=>(await window.desktop.snapshot()).buyerSettings.mappingFallbackModelId===id,saved.id);
+  await assert.rejects(page.evaluate(id=>window.desktop.selectModel(id),saved.id),/仅作为互拓资料填写备用模型/);
+  const selected=await page.evaluate(()=>window.desktop.snapshot());assert.equal(selected.catalog.activeId,before.catalog.activeId);assert.equal(selected.vision.model,'gpt-6.1-sol');
+  assert.equal(await page.locator('[data-model="'+saved.id+'"] .use-model').count(),0);assert.equal(await page.locator('#activeModel option[value="'+saved.id+'"]').isDisabled(),true);
+  const disk=await fs.readFile(path.join(profile,'profiles',profileId(user),'models.json'),'utf8');assert.doesNotMatch(disk,/fixture-deepseek-secret-not-real/);
+  const qa=path.join(root,'output/qa','release-'+require('../manifest.json').version_name);await fs.mkdir(qa,{recursive:true});
+  await page.locator('#buyerMappingFallbackModel').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(qa,'fallback-settings-desktop.png')});
+  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(800,620));assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  await page.screenshot({path:path.join(qa,'fallback-settings-800.png')});assert.deepEqual(errors,[]);
+});

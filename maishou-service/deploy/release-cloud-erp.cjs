@@ -1,11 +1,19 @@
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),cp=require('node:child_process'),{parseEnv}=require('node:util');
 const ROOT='/home/wsf/productC',FORMAL='http://8.148.144.131/prod-api/admin-api';
+const backendFiles=['agent-memory-contract.js','agent-memory-store.js','server.js'];
+const portalFiles=['site/maishou/admin/index.html','site/maishou/admin/admin.js','site/maishou/admin/admin.css',
+ 'site/maishou/admin/erp-users/index.html','site/maishou/admin/erp-users/erp-users.js','site/maishou/admin/erp-users/erp-users.css'];
 const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const atomic=(file,data,mode=0o600)=>{const tmp=file+'.formal-new';fs.writeFileSync(tmp,data,{flag:'wx',mode});fs.renameSync(tmp,file);};
 async function main(){
  const stage=path.resolve(process.argv[2]||'');if(path.dirname(stage)!=='/home/deploy'||!/^productC-formal-erp-[a-f0-9-]{36}$/.test(path.basename(stage))||fs.realpathSync(stage)!==stage)throw Error('Invalid stage');
  const manifest=JSON.parse(fs.readFileSync(path.join(stage,'manifest.json'),'utf8'));
- for(const [relative,sha]of Object.entries(manifest.files)){if(!['server.js','site/maishou/admin/erp-users/index.html'].includes(relative)||hash(path.join(stage,relative))!==sha)throw Error('Invalid staged file');}
+ const releaseFiles=[...backendFiles,...portalFiles];
+ if(Object.keys(manifest.files).length!==releaseFiles.length)throw Error('Incomplete gateway release');
+ for(const relative of releaseFiles){
+  const file=path.join(stage,relative);
+  if(fs.realpathSync(file)!==file||!fs.statSync(file).isFile()||hash(file)!==manifest.files[relative])throw Error('Invalid staged file: '+relative);
+ }
  const envFile=path.join(ROOT,'erp-proxy.env'),previousEnv=fs.readFileSync(envFile,'utf8'),env=parseEnv(previousEnv),database=env.ERP_MAPPING_FILE||path.join(ROOT,'data/erp-mappings.json');
  if(fs.realpathSync(path.dirname(database))!==path.join(ROOT,'data'))throw Error('Unexpected mapping path');
  const {createServer,ErpMappingStore}=require(path.join(stage,'server.js'));
@@ -26,17 +34,35 @@ async function main(){
   }checks.push(accountCheck);
  }}finally{await probe.close();fs.rmSync(cloneDir,{recursive:true,force:true});}
  const backup=path.join('/home/deploy/productC-release-backups','formal-erp-'+new Date().toISOString().replace(/[:.]/g,'-'));fs.mkdirSync(backup,{recursive:true,mode:0o700});
+ const backupFiles=[
+  {file:envFile,name:'erp-proxy.env',mode:0o600},
+  {file:database,name:'erp-mappings.json',mode:0o600},
+  ...backendFiles.map(name=>({file:path.join(ROOT,'backend',name),name:name.replace('.js','-before.js'),mode:0o644,optional:name!=='server.js'})),
+  ...portalFiles.map(file=>({file:path.join(ROOT,file),name:file.slice('site/maishou/'.length).replaceAll('/','-')+'-before',mode:0o644}))
+ ];
  if(cp.execFileSync('ss',['-Hnt','state','established','( sport = :4600 )'],{encoding:'utf8'}).trim())throw Error('Gateway has active requests');
  cp.execFileSync('sudo',['-n','systemctl','stop','maishou.service']);
  let changed=false;
  try{
-  for(const [file,name]of [[envFile,'erp-proxy.env'],[database,'erp-mappings.json'],[path.join(ROOT,'backend/server.js'),'server-before.js'],[path.join(ROOT,'site/maishou/admin/erp-users/index.html'),'erp-users-before.html']]){fs.copyFileSync(file,path.join(backup,name));fs.chmodSync(path.join(backup,name),0o600);}
+  for(const {file,name,optional} of backupFiles){
+   if(optional&&!fs.existsSync(file))continue;
+   fs.copyFileSync(file,path.join(backup,name));fs.chmodSync(path.join(backup,name),0o600);
+  }
   const store=new ErpMappingStore(database,env.ERP_MAPPING_KEY);await store.load();const freshConfig={...store.getSettings(),erpBaseUrl:FORMAL,...(config.directSaveConfirmed?{directSaveConfirmed:true}:{})};changed=true;await store.setSettings(freshConfig);
   const nextEnv=previousEnv.split(/\r?\n/).filter(line=>!/^\s*(?:ERP_BASE_URL|FORMAL_ERP_BASE_URL|ERP_HTTP_TEST_ORIGIN|ERP_TEST_MODE)\s*=/.test(line));nextEnv.push('ERP_BASE_URL='+FORMAL);atomic(envFile,nextEnv.join('\n').replace(/\n+$/,'')+'\n');
-  atomic(path.join(ROOT,'backend/server.js'),fs.readFileSync(path.join(stage,'server.js')),0o644);atomic(path.join(ROOT,'site/maishou/admin/erp-users/index.html'),fs.readFileSync(path.join(stage,'site/maishou/admin/erp-users/index.html')),0o644);
+  for(const name of backendFiles)atomic(path.join(ROOT,'backend',name),fs.readFileSync(path.join(stage,name)),0o644);
+  for(const file of portalFiles)atomic(path.join(ROOT,file),fs.readFileSync(path.join(stage,file)),0o644);
   const verify=new ErpMappingStore(database,env.ERP_MAPPING_KEY);await verify.load();if(JSON.stringify(verify.list().map(row=>verify.get(row.accountId)))!==expectedRows)throw Error('Account mappings changed');if(verify.getSettings().erpBaseUrl!==FORMAL)throw Error('Endpoint not saved');
   cp.execFileSync('sudo',['-n','systemctl','start','maishou.service']);let healthy=false;for(let i=0;i<12;i++){try{healthy=(await fetch('http://127.0.0.1:4600/healthz')).status===200;if(healthy)break;}catch{}await new Promise(resolve=>setTimeout(resolve,500));}if(!healthy)throw Error('Gateway health failed');if((await fetch('http://127.0.0.1:4600/erp-config/me')).status!==401)throw Error('Auth boundary failed');
- }catch(error){cp.execFileSync('sudo',['-n','systemctl','stop','maishou.service']);if(changed){for(const [name,file]of [['erp-proxy.env',envFile],['erp-mappings.json',database],['server-before.js',path.join(ROOT,'backend/server.js')],['erp-users-before.html',path.join(ROOT,'site/maishou/admin/erp-users/index.html')]])atomic(file,fs.readFileSync(path.join(backup,name)),name.includes('.js')||name.includes('.html')?0o644:0o600);}cp.execFileSync('sudo',['-n','systemctl','start','maishou.service']);throw error;}
+ }catch(error){
+  cp.execFileSync('sudo',['-n','systemctl','stop','maishou.service']);
+  if(changed)for(const {file,name,mode,optional} of backupFiles){
+   const original=path.join(backup,name);
+   if(optional&&!fs.existsSync(original))fs.rmSync(file,{force:true});
+   else atomic(file,fs.readFileSync(original),mode);
+  }
+  cp.execFileSync('sudo',['-n','systemctl','start','maishou.service']);throw error;
+ }
  const result={deployed:true,checkedAt:new Date().toISOString(),endpoint:FORMAL,backup,accountMappingsPreserved:true,mappedAccounts:rows.length,serverSha256:hash(path.join(ROOT,'backend/server.js')),observedTargets:[...observedTargets],checks,productWrites:0};fs.writeFileSync(path.join(stage,'result.json'),JSON.stringify(result,null,2),{mode:0o600});console.log(JSON.stringify(result));
 }
 main().catch(error=>{console.error('Formal ERP release stopped: '+error.message);process.exitCode=1});

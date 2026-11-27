@@ -56,6 +56,8 @@ async function syncBuyerFolder({ rootDir, task, sourceImage }) {
     supplierFacts: task.automation?.facts || null, marketplace: task.automation?.marketplace || null,
     supplierImages: task.automation?.supplierDetails?.images || [], collectionImages: task.automation?.collection?.images || [],
     erpPayload: task.automation?.mapped?.payload || null, fieldEvidence: task.automation?.mapped?.evidence || null,
+    supplierChangeHistory: task.automation?.supplierChangeHistory || [],
+    sizeCrop: task.automation?.sizeCrop || null,
     operators: { selection: task.origin?.selectOperator || '', buyer: task.origin?.buyerOperator || '' },
     updatedAt: task.updatedAt || new Date().toISOString()
   };

@@ -37,7 +37,7 @@ test('淘宝高分也等待人工选图，不能自动以销量或模型分数�
   await workflow.saveTaobaoSearch(task.id,[matched]);
   await workflow.patchAutomation(task.id,{enabled:true,state:'queued',step:'marketplace',checkpoints:{marketplaceComparison:{jobId:'2c6522d8-9c85-4ad6-a3d9-90e8557dddc8',result:{status:'complete',items:[matched]}}}});
   const liveJob={id:'2c6522d8-9c85-4ad6-a3d9-90e8557dddc8',buyerTaskId:task.id,status:'complete',items:[matched]};
-  const providers=createBuyerProviders({workflow,bridge:{snapshot:()=>({jobs:[liveJob]})},settings:{},model:()=>null}),engine=new BuyerEngine({workflow,providers});engine.resume=async()=>{};t.after(()=>engine.close());
+  const providers=createBuyerProviders({workflow,bridge:{snapshot:()=>({jobs:[liveJob]})},settings:{},model:()=>null}),engine=new BuyerEngine({workflow,providers});engine.continueTask=async()=>{};t.after(()=>engine.close());
   await engine.step(task);assert.equal(task.automation.step,'marketplace');assert.equal(task.automation.state,'attention');assert.equal(task.automation.tags[0],'淘宝套图待人工确认');assert.equal(task.automation.marketplace,undefined);
   const reviewed=review.apply(matched,{verdict:'likely_same',note:'人工看图确认'});assert.equal(review.decision(reviewed).verdict,'likely_same');
   liveJob.items=[reviewed];
@@ -55,7 +55,7 @@ test('v4已人工确认的相似款在继续原任务时读取最新审核，不
   const job={id:jobId,buyerTaskId:task.id,status:'partial',items:[reviewed]};
   const bridge={snapshot:()=>({jobs:[job],browserCommands:[]}),retry:async()=>{retried++;throw Error('不应再调用模型');}};
   const providers=createBuyerProviders({workflow,bridge,settings:{},model:()=>null});providers.validateTask=async()=>{validated++;};
-  const engine=new BuyerEngine({workflow,providers});engine.resume=async()=>{};t.after(()=>engine.close());
+  const engine=new BuyerEngine({workflow,providers});engine.continueTask=async()=>{};t.after(()=>engine.close());
   await engine.retry(task.id);await engine.step(task);
   assert.equal(task.automation.step,'collection');assert.equal(task.marketplaceCandidate.jobId,jobId);assert.equal(task.marketplaceCandidate.candidateIndex,0);assert.equal(task.automation.marketplace.url,old.detailUrl);
   assert.equal(task.automation.checkpoints.marketplaceComparison.result.items[0].humanReview.verdict,'likely_same');assert.equal(retried,0);assert.equal(validated,2);
@@ -79,7 +79,7 @@ test('多个v4人工同款不擅自选一个；撤销审核或丢失活批次不
   assert.equal((await providers.marketplace(task)).url,reviewed[1].detailUrl);
   jobs[0].items=reviewed.map(({humanReview,...item})=>item);
   assert.equal((await providers.marketplace(task)).requiresHuman,true);
-  jobs=[];await assert.rejects(()=>providers.marketplace(task),/识别记录已移除/);
+  jobs=[];await assert.rejects(()=>providers.marketplace(task),/比对记录已移除/);
   jobs=[{id:jobId,buyerTaskId:crypto.randomUUID(),status:'complete',items:reviewed}];await assert.rejects(()=>providers.marketplace(task),/当前商品不一致/);
 });
 

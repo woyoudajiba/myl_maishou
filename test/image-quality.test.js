@@ -75,6 +75,13 @@ test('高清获取的每次跳转都检查域名与公网地址，拒绝内网�
   await assert.rejects(downloadCandidate('https://imgcdn.wsy.com/a.jpg', undefined, { transport: async () => new Response('', { status: 302, headers: { location: 'https://example.org/private.jpg' } }) }), /域名/);
   await assert.rejects(downloadCandidate('https://imgcdn.wsy.com/a.jpg', undefined, { transport: async () => new Response('x', { headers: { 'content-length': String(13 * 1024 * 1024) } }) }), /超过12MB/);
 });
+test('互拓当前商品OSS图片可送模；仅允许指定桶及图片路径且保留公网校验',async t=>{
+ const {validatePublicImageUrl}=require('../desktop/images');t.mock.method(dns,'lookup',async()=>[{address:'93.184.216.34'}]);
+ const imageUrl='https://hutuo-erp.oss-cn-shenzhen.aliyuncs.com/info/20261117/aaaaaaaa.jpg',picture=await png(1440,1440);
+ const result=await downloadCandidate(imageUrl,undefined,{transport:async()=>new Response(picture)});assert.equal(result.evidence.sourceWidth,1440);assert.equal(result.evidence.sourceHeight,1440);
+ for(const value of [imageUrl.replace('hutuo-erp.','other-bucket.'),imageUrl.replace('/info/','/private/'),imageUrl.replace('.jpg','.json')])await assert.rejects(()=>validatePublicImageUrl(value),/域名不在/);
+ dns.lookup.mock.mockImplementation(async()=>[{address:'127.0.0.1'}]);await assert.rejects(()=>validatePublicImageUrl(imageUrl),/局域网/);
+});
 
 test('504不冒充鉴权错误，不透出服务端原文；截断输出不能当成功', async () => {
   const config = { endpoint: 'https://model.example/v1/chat/completions', model: 'vision', apiKey: 'private' };

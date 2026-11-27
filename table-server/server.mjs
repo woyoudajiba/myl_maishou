@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const MAX_BODY = 8 * 1024 * 1024;
 const MAX_ROWS_PER_REQUEST = 1000;
+const MAX_THUMBNAIL_BYTES = 32 * 1024;
 const TABLE_ID = /^[\da-f-]{36}$/i;
 const sourceTypes = new Set(['douyin', 'taobao', 'wsy', 'zwd', 'qcc', 'e3hui']);
 const sourceDomains = { douyin: ['douyin.com', 'jinritemai.com'], taobao: ['taobao.com', 'tmall.com'], wsy: ['wsy.com'], zwd: ['17zwd.com'], qcc: ['17qcc.com'], e3hui: ['e3hui.com', 'e3hui.cn'] };
@@ -72,6 +73,33 @@ function processableRow(value) {
   return sourceDomains[normalized.sourceType].some(domain => host === domain || host.endsWith(`.${domain}`));
 }
 
+function productLinkKey(value) {
+  const safe = validUrl(value);
+  if (!safe) return '';
+  const url = new URL(safe);
+  const itemId = url.searchParams.get('id');
+  if (['item.taobao.com','detail.tmall.com'].includes(url.hostname) && url.pathname === '/item.htm' && /^\d{5,25}$/.test(itemId || '')) {
+    return url.origin + '/item.htm?id=' + itemId;
+  }
+  url.hash = '';
+  for (const name of [...url.searchParams.keys()]) {
+    if (/^(spm|utm_|from$|track|scm)/i.test(name)) url.searchParams.delete(name);
+  }
+  return url.href;
+}
+
+function thumbnailBytes(value) {
+  if (typeof value !== 'string' || value.length > Math.ceil(MAX_THUMBNAIL_BYTES / 3) * 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+    throw new Error('商品缩略图必须为 32 KB 以内的 JPEG');
+  }
+  const bytes = Buffer.from(value,'base64');
+  if (bytes.length < 32 || bytes.length > MAX_THUMBNAIL_BYTES || bytes.toString('base64') !== value
+      || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes.at(-2) !== 0xff || bytes.at(-1) !== 0xd9) {
+    throw new Error('商品缩略图必须为 32 KB 以内的 JPEG');
+  }
+  return bytes;
+}
+
 function retryableSupplierRow(value) {
   if (value.automation_state !== 'attention' || value.human_status !== 'approved' || !value.task_id || value.erp_product_no) return false;
   const step = String(value.automation_step || '');
@@ -116,6 +144,10 @@ function createSchema(db) {
     );
     CREATE INDEX IF NOT EXISTS rows_table_position ON rows(table_id, position, id);
     CREATE INDEX IF NOT EXISTS rows_table_status ON rows(table_id, human_status, automation_state);
+    CREATE TABLE IF NOT EXISTS thumbnails (
+      key TEXT PRIMARY KEY,
+      jpeg BLOB NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
       table_id TEXT NOT NULL,
@@ -148,6 +180,7 @@ function createSchema(db) {
     ['rows', 'confirmed_user_id', "TEXT NOT NULL DEFAULT ''"],
     ['rows', 'confirmed_at', "TEXT NOT NULL DEFAULT ''"],
     ['rows', 'fields_json', "TEXT NOT NULL DEFAULT '{}'"],
+    ['rows', 'thumbnail_key', "TEXT NOT NULL DEFAULT ''"],
     ['table_history', 'row_count', 'INTEGER NOT NULL DEFAULT 0'],
     ['table_history', 'changes_json', "TEXT NOT NULL DEFAULT '[]'"],
   ]) if (!db.prepare(`PRAGMA table_info(${name})`).all().some(item => item.name === column)) db.exec(`ALTER TABLE ${name} ADD COLUMN ${column} ${definition}`);
@@ -184,6 +217,7 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(path.join(dataDir, 'online-tables.sqlite'));
   createSchema(db);
+  db.function('product_link_key',{deterministic:true},productLinkKey);
   // Existing table records and rows are retained, but shared access no longer uses per-table tokens.
   db.exec("UPDATE tables SET token_hash = '' WHERE token_hash <> ''");
   const streams = new Map();
@@ -196,6 +230,7 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
       ...storedFields(value),
       id: value.id, position: value.position, articleNo: value.article_no, sourceType: value.source_type,
       sourceUrl: value.source_url, title: value.title, note: value.note, humanStatus: value.human_status,
+      thumbnailKey: value.thumbnail_key || '',
       confirmedBy:value.confirmed_by||'',confirmedUserId:value.confirmed_user_id||'',confirmedAt:value.confirmed_at||'',
       taskId: value.task_id, automationState: value.automation_state, automationStep: value.automation_step || '', automationError: value.automation_error,
       erpProductNo: value.erp_product_no, version: value.version, updatedBy: value.updated_by,
@@ -289,6 +324,59 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
     mutate(tableId, user, 'import', `新增/导入 ${inputRows.length} 行`, () => writeRows(inputRows));
     return { imported: inputRows.length, rows:inserted, table: publicTable(table(tableId)) };
   }
+  function submitProduct(tableId, input, user, confirmation) {
+    const product = normalizeRow({...input,humanStatus:'approved'});
+    if (!TABLE_ID.test(String(input.taskId || '')) || !processableRow(product)) throw new Error('请提供支持的 HTTPS 商品链接和任务编号');
+    const taskId = input.taskId;
+    const key = productLinkKey(product.sourceUrl);
+    const byTask = db.prepare('SELECT * FROM rows WHERE task_id=? LIMIT 1').get(taskId);
+    if (byTask && (byTask.deleted || byTask.table_id!==tableId || productLinkKey(byTask.source_url)!==key)) {
+      throw Object.assign(new Error('该任务已绑定其他商品或其共享行已删除'),{status:409});
+    }
+    const matching = byTask ? [byTask] : db.prepare("SELECT * FROM rows WHERE table_id=? AND deleted=0 AND source_url<>'' AND product_link_key(source_url)=? ORDER BY position,id").all(tableId,key);
+    const existing = matching.find(item=>item.task_id) || matching.find(item=>item.human_status!=='rejected') || matching[0];
+    if (existing?.task_id || existing?.human_status==='rejected') {
+      return {row:publicRow(existing),duplicate:true,table:publicTable(table(tableId))};
+    }
+
+    const id = existing?.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+    mutate(tableId,user,'submit','从 MCP 确认并绑定商品',()=>{
+      if (existing) {
+        const previousApproval = existing.human_status === 'approved';
+        db.prepare("UPDATE rows SET human_status='approved',task_id=?,automation_state='queued',automation_step='source',confirmed_by=?,confirmed_user_id=?,confirmed_at=?,version=version+1,updated_by=?,updated_at=? WHERE id=?")
+          .run(taskId,previousApproval?existing.confirmed_by:confirmation.name,previousApproval?existing.confirmed_user_id:confirmation.id,
+            previousApproval?existing.confirmed_at:now,user,now,id);
+      } else {
+        const position = publicTable(table(tableId)).nextPosition;
+        db.prepare(`INSERT INTO rows(id,table_id,position,article_no,source_type,source_url,title,human_status,task_id,automation_state,automation_step,
+          fields_json,confirmed_by,confirmed_user_id,confirmed_at,updated_by,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,'approved',?,'queued','source',?,?,?,?,?,?,?)`)
+          .run(id,tableId,position,product.articleNo,product.sourceType,product.sourceUrl,product.title,taskId,
+            JSON.stringify(rowFields({tableId:String(position).padStart(2,'0')})),confirmation.name,confirmation.id,now,user,now,now);
+      }
+      emit(tableId,id,existing?'row-updated':'row-upserted',publicRow(row(id)));
+    });
+    return {row:publicRow(row(id)),duplicate:!!existing,table:publicTable(table(tableId))};
+  }
+  function storeThumbnail(tableId, rowId, input, user) {
+    const current = row(rowId);
+    if (!current || current.table_id !== tableId || current.deleted) throw Object.assign(new Error('表格行不存在或已删除'),{status:404});
+    const source = productLinkKey(current.source_url);
+    if (!input.taskId || current.task_id !== input.taskId || !source || source!==productLinkKey(input.sourceUrl)) {
+      throw Object.assign(new Error('只有来源一致的当前绑定任务可以更新商品缩略图'),{status:409});
+    }
+    const jpeg = thumbnailBytes(input.jpeg);
+    const key = hash(jpeg);
+    if (key === current.thumbnail_key) return publicRow(current);
+    return mutate(tableId,user,'thumbnail','更新商品缩略图',()=>{
+      db.prepare('INSERT OR IGNORE INTO thumbnails(key,jpeg) VALUES(?,?)').run(key,jpeg);
+      db.prepare('UPDATE rows SET thumbnail_key=?,version=version+1,updated_at=?,updated_by=? WHERE id=?').run(key,new Date().toISOString(),user,rowId);
+      const updated = publicRow(row(rowId));
+      emit(tableId,rowId,'row-updated',updated);
+      return updated;
+    });
+  }
   function updateRow(tableId, rowId, patch, ifVersion, user, taskId, confirmation=confirmationActor(user)) {
     const current = row(rowId);
     if (!current || current.table_id !== tableId || (current.deleted && !current.task_id)) throw Object.assign(new Error('表格行不存在'), { status: 404 });
@@ -298,6 +386,13 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
     if (current.task_id && ['articleNo', 'sourceType', 'sourceUrl', 'humanStatus','selectDate','tableId'].some(key => Object.hasOwn(patch || {}, key) && patch[key] !== publicRow(current)[key])) throw Object.assign(new Error('该行已领取，不能再修改货号、来源链接、目录编号或确认状态'), { status: 409, current: publicRow(current) });
     const next = { ...storedFields(current),articleNo: current.article_no, sourceType: current.source_type, sourceUrl: current.source_url, title: current.title, note: current.note, humanStatus: current.human_status };
     for (const key of Object.keys(next)) if (Object.hasOwn(patch || {}, key)) next[key] = patch[key];
+    if (taskId && !next.title) next.title = clean(patch?.sourceTitle,300);
+    if(Object.hasOwn(patch||{},'supplierArticleNoReset')){
+      const reset=patch.supplierArticleNoReset;
+      if(!taskId||current.task_id!==taskId||!reset||!TABLE_ID.test(String(reset.id||''))||typeof reset.previousArticleNo!=='string'||current.erp_product_no||patch.automationStep!=='supplier_compare'||patch.automationState!=='attention'||Object.hasOwn(patch,'supplierArticleNo'))throw Object.assign(new Error('仅原任务返回供应商候选时可重置旧货号，已有互拓商品不得修改'),{status:409,current:publicRow(current)});
+      if(current.article_no&&current.article_no!==reset.previousArticleNo)throw Object.assign(new Error('表格货号与本次回退记录不一致，未覆盖'),{status:409,current:publicRow(current)});
+      next.articleNo='';
+    }
     if(Object.hasOwn(patch||{},'supplierArticleNo')){
       if(!taskId||current.task_id!==taskId)throw Object.assign(new Error('只有当前绑定任务可回填供应商货号'),{status:409,current:publicRow(current)});
       const code=clean(patch.supplierArticleNo,121);
@@ -313,7 +408,8 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
       ?current.human_status==='approved'?{name:current.confirmed_by||'',id:current.confirmed_user_id||'',at:current.confirmed_at||''}:{...confirmation,at:now}
       :{name:'',id:'',at:''};
     return mutate(tableId, user, 'update', `修改 ${current.article_no || current.id}`, () => {
-    db.prepare('UPDATE rows SET article_no=?,source_type=?,source_url=?,title=?,note=?,human_status=?,automation_state=?,automation_step=?,automation_error=?,erp_product_no=?,version=version+1,updated_by=?,updated_at=?,fields_json=?,confirmed_by=?,confirmed_user_id=?,confirmed_at=? WHERE id=? AND table_id=?').run(normalized.articleNo, normalized.sourceType, normalized.sourceUrl, normalized.title, normalized.note, normalized.humanStatus, automationState, automationStep, automationError, erpProductNo, user, now,JSON.stringify(rowFields(normalized)),approval.name,approval.id,approval.at, rowId, tableId);
+    const thumbnailKey = productLinkKey(normalized.sourceUrl)===productLinkKey(current.source_url) ? current.thumbnail_key : '';
+    db.prepare('UPDATE rows SET article_no=?,source_type=?,source_url=?,title=?,note=?,human_status=?,automation_state=?,automation_step=?,automation_error=?,erp_product_no=?,version=version+1,updated_by=?,updated_at=?,fields_json=?,confirmed_by=?,confirmed_user_id=?,confirmed_at=?,thumbnail_key=? WHERE id=? AND table_id=?').run(normalized.articleNo, normalized.sourceType, normalized.sourceUrl, normalized.title, normalized.note, normalized.humanStatus, automationState, automationStep, automationError, erpProductNo, user, now,JSON.stringify(rowFields(normalized)),approval.name,approval.id,approval.at, thumbnailKey,rowId, tableId);
     const updated = publicRow(row(rowId)); emit(tableId, rowId, 'row-updated', updated); return updated;
     });
   }
@@ -327,7 +423,7 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
     const checkpoint = db.prepare("SELECT * FROM table_history WHERE table_id=? AND id<=? AND snapshot_json <> 'null' ORDER BY id DESC LIMIT 1").get(tableId, Number(historyId));
     if (!checkpoint) throw new Error('历史基线不存在，无法恢复');
     const restored = new Map(JSON.parse(checkpoint.snapshot_json).map(item=>[item.id,item]));
-    const columns = {articleNo:'article_no',sourceType:'source_type',sourceUrl:'source_url',humanStatus:'human_status',taskId:'task_id',automationState:'automation_state',automationStep:'automation_step',automationError:'automation_error',erpProductNo:'erp_product_no',confirmedBy:'confirmed_by',confirmedUserId:'confirmed_user_id',confirmedAt:'confirmed_at',updatedBy:'updated_by',createdAt:'created_at',updatedAt:'updated_at'};
+    const columns = {articleNo:'article_no',sourceType:'source_type',sourceUrl:'source_url',thumbnailKey:'thumbnail_key',humanStatus:'human_status',taskId:'task_id',automationState:'automation_state',automationStep:'automation_step',automationError:'automation_error',erpProductNo:'erp_product_no',confirmedBy:'confirmed_by',confirmedUserId:'confirmed_user_id',confirmedAt:'confirmed_at',updatedBy:'updated_by',createdAt:'created_at',updatedAt:'updated_at'};
     for (const entry of db.prepare('SELECT changes_json FROM table_history WHERE table_id=? AND id>=? AND id<? ORDER BY id').all(tableId,checkpoint.id,Number(historyId))) {
       for (const change of JSON.parse(entry.changes_json)) {
         if (!change.after || change.after.deleted) {restored.delete(change.rowId);continue;}
@@ -342,7 +438,7 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
   function restoredContent(saved, existing) {
     const identity=existing?.task_id?existing:saved,fields=storedFields(saved);
     if(existing?.task_id){const current=storedFields(existing);fields.selectDate=current.selectDate;fields.tableId=current.tableId;}
-    return {...saved,article_no:identity.article_no,source_type:identity.source_type,source_url:identity.source_url,human_status:existing?.task_id?identity.human_status:'pending',confirmed_by:existing?.task_id?existing.confirmed_by||'':'',confirmed_user_id:existing?.task_id?existing.confirmed_user_id||'':'',confirmed_at:existing?.task_id?existing.confirmed_at||'':'',fields_json:JSON.stringify(fields)};
+    return {...saved,article_no:identity.article_no,source_type:identity.source_type,source_url:identity.source_url,thumbnail_key:identity.thumbnail_key||'',human_status:existing?.task_id?identity.human_status:'pending',confirmed_by:existing?.task_id?existing.confirmed_by||'':'',confirmed_user_id:existing?.task_id?existing.confirmed_user_id||'':'',confirmed_at:existing?.task_id?existing.confirmed_at||'':'',fields_json:JSON.stringify(fields)};
   }
   function restorePlan(tableId, historyId) {
     const entry = historyEntry(tableId, historyId), saved = historyRows(tableId, historyId);
@@ -391,31 +487,51 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
           return json(res,200,{ok:true,row:publicRow(found),offset});
         }
         const query=clean(url.searchParams.get('search'),300);
+        const linkKey=productLinkKey(clean(url.searchParams.get('search'),2000));
         if(!query)return json(res,200,{ok:true,total:0,index:0,row:null});
         const searchable=['article_no','source_url','title','note','confirmed_by','erp_product_no',...businessFields.map(key=>`COALESCE(json_extract(fields_json,'$.${key}'),'')`)];
-        const predicate=searchable.map(column=>`instr(lower(${column}),lower(?))>0`).join(' OR '),args=[target.id,...searchable.map(()=>query)];
+        const conditions=searchable.map(column=>`instr(lower(${column}),lower(?))>0`);
+        const args=[target.id,...searchable.map(()=>query)];
+        if(linkKey){conditions.push('product_link_key(source_url)=?');args.push(linkKey);}
+        const predicate=conditions.join(' OR ');
         const total=db.prepare(`SELECT COUNT(*) AS n FROM rows WHERE table_id=? AND deleted=0 AND (${predicate})`).get(...args).n;
         if(!total)return json(res,200,{ok:true,total:0,index:0,row:null});
         const requested=Number(url.searchParams.get('index'))||0,index=((Math.trunc(requested)%total)+total)%total;
         const found=db.prepare(`SELECT * FROM rows WHERE table_id=? AND deleted=0 AND (${predicate}) ORDER BY position,id LIMIT 1 OFFSET ?`).get(...args,index);
         const offset=db.prepare('SELECT COUNT(*) AS n FROM rows WHERE table_id=? AND deleted=0 AND (position < ? OR (position=? AND id<?))').get(target.id,found.position,found.position,found.id).n;
         const publicValue=publicRow(found),matchFields=['articleNo','sourceUrl','title','note','confirmedBy','erpProductNo',...businessFields].filter(key=>String(publicValue[key]||'').toLowerCase().includes(query.toLowerCase()));
+        if(linkKey&&productLinkKey(found.source_url)===linkKey&&!matchFields.includes('sourceUrl'))matchFields.push('sourceUrl');
         return json(res,200,{ok:true,total,index,row:publicValue,offset,matchFields});
       }
       if (req.method === 'GET' && !action) {
-        const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+        const includeThumbnails = url.searchParams.get('thumbnails') === '1';
+        const limit = Math.min(includeThumbnails ? 100 : 1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
         const offset = Math.max(0, Number(url.searchParams.get('offset') || 0));
         const status = clean(url.searchParams.get('status'), 20);
         const search = clean(url.searchParams.get('search'), 300);
+        const linkKey = productLinkKey(clean(url.searchParams.get('search'),2000));
         const where = ' AND deleted=0' + (status && humanStates.has(status) ? " AND human_status = ? AND source_url<>''" : '');
-        const searchWhere = search ? ` AND (article_no LIKE ? ESCAPE '\\' OR source_url LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\' OR confirmed_by LIKE ? ESCAPE '\\' OR fields_json LIKE ? ESCAPE '\\')` : '';
+        const matchLink = linkKey ? ' OR product_link_key(source_url)=?' : '';
+        const searchWhere = search ? ` AND (article_no LIKE ? ESCAPE '\\' OR source_url LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR note LIKE ? ESCAPE '\\' OR confirmed_by LIKE ? ESCAPE '\\' OR fields_json LIKE ? ESCAPE '\\'${matchLink})` : '';
         const searchValue = `%${search.replace(/[\\%_]/g, char => `\\${char}`)}%`;
         const args = status && humanStates.has(status) ? [target.id, status] : [target.id];
         if (search) args.push(...Array(6).fill(searchValue));
+        if (linkKey) args.push(linkKey);
+        const countArgs = [...args];
         args.push(limit, offset);
         const rows = db.prepare(`SELECT * FROM rows WHERE table_id = ?${where}${searchWhere} ORDER BY position ASC,id ASC LIMIT ? OFFSET ?`).all(...args).map(publicRow);
-        const countArgs = status && humanStates.has(status) ? [target.id, status] : [target.id];
-        if (search) countArgs.push(...Array(6).fill(searchValue));
+        if (includeThumbnails) {
+          const thumbnail = db.prepare('SELECT jpeg FROM thumbnails WHERE key=?');
+          const dataByKey = new Map();
+          for (const item of rows) {
+            if (!item.thumbnailKey) continue;
+            if (!dataByKey.has(item.thumbnailKey)) {
+              const image = thumbnail.get(item.thumbnailKey)?.jpeg;
+              dataByKey.set(item.thumbnailKey,image ? 'data:image/jpeg;base64,'+Buffer.from(image).toString('base64') : '');
+            }
+            item.thumbnail = dataByKey.get(item.thumbnailKey);
+          }
+        }
         const matchedCount = db.prepare(`SELECT COUNT(*) AS count FROM rows WHERE table_id = ?${where}${searchWhere}`).get(...countArgs).count;
         return json(res, 200, { ok: true, table: publicTable(table(target.id)), rows, offset, limit, search, matchedCount, nextOffset: offset+rows.length<matchedCount ? offset + rows.length : null });
       }
@@ -460,18 +576,26 @@ function createOnlineTableServer({ port = Number(process.env.PORT || 43900), hos
         mutate(target.id, user, 'rollback', `恢复记录 #${historyId} 操作前的表格内容`, () => {
           // Tombstones retain task IDs and receipts even when a restored version omits a row.
           db.prepare('UPDATE rows SET deleted=1,version=version+1,updated_by=?,updated_at=? WHERE table_id=?').run(user, now, target.id);
-          const restore = db.prepare('UPDATE rows SET position=?,article_no=?,source_type=?,source_url=?,title=?,note=?,human_status=?,fields_json=?,confirmed_by=?,confirmed_user_id=?,confirmed_at=?,deleted=0,updated_by=?,updated_at=? WHERE id=? AND table_id=?');
+          const restore = db.prepare('UPDATE rows SET position=?,article_no=?,source_type=?,source_url=?,title=?,note=?,human_status=?,fields_json=?,confirmed_by=?,confirmed_user_id=?,confirmed_at=?,thumbnail_key=?,deleted=0,updated_by=?,updated_at=? WHERE id=? AND table_id=?');
           for (const saved of savedRows) {
             const existing = row(saved.id);
             if (!existing || existing.table_id !== target.id) throw new Error('历史行不存在，无法安全恢复任务绑定');
             const next=restoredContent(saved,existing);
-            restore.run(saved.position, next.article_no, next.source_type, next.source_url, next.title, next.note, next.human_status,next.fields_json,next.confirmed_by,next.confirmed_user_id,next.confirmed_at, user, now, saved.id, target.id);
+            restore.run(saved.position, next.article_no, next.source_type, next.source_url, next.title, next.note, next.human_status,next.fields_json,next.confirmed_by,next.confirmed_user_id,next.confirmed_at,next.thumbnail_key,user, now, saved.id, target.id);
           }
           emit(target.id, '', 'table-rollback', { tableId: target.id, historyId, rowCount: savedRows.length, updatedAt: now });
         });
         return json(res, 200, { ok: true, table: publicTable(table(target.id)), historyId });
       }
       if (req.method === 'POST' && action === 'rows') { const body = await parseBody(req); return json(res, 200, { ok: true, ...importRows(target.id, body.rows, user,req.tableConfirmation||confirmationActor(user)) }); }
+      if (req.method === 'POST' && action === 'submit' && !tableMatch[3]) {
+        const body = await parseBody(req);
+        return json(res,200,{ok:true,...submitProduct(target.id,body,user,req.tableConfirmation||confirmationActor(user))});
+      }
+      if (req.method === 'PUT' && action === 'thumbnail' && TABLE_ID.test(tableMatch[3] || '')) {
+        const body = await parseBody(req);
+        return json(res,200,{ok:true,row:storeThumbnail(target.id,tableMatch[3],body,user)});
+      }
       if (req.method === 'POST' && action === 'restart' && TABLE_ID.test(tableMatch[3] || '')) {
         const body=await parseBody(req),rowId=tableMatch[3],previousTaskId=String(body.previousTaskId||''),taskId=String(body.taskId||''),ifVersion=Number(body.ifVersion);
         if(!TABLE_ID.test(previousTaskId)||!TABLE_ID.test(taskId)||taskId===previousTaskId)return fail(res,400,'重启任务编号无效');

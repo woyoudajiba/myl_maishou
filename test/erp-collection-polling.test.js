@@ -45,6 +45,80 @@ test('预查失败不能误当作无记录；恢复后只登记一次，原图�
   imageFail=false;f.advance(60000);await f.engine.step(f.task);assert.equal(f.task.automation.step,'mapping');assert.equal(posts,1);assert.ok(calls>=6);
 });
 
+test('互拓账号拒绝时暂停自动采集查询，修复账号后从原商品重新预查', { timeout: 5000 }, async t => {
+  let authorized = false;
+  const methods = [];
+  const f = await fixture(t, async (_url, options) => {
+    methods.push(options.method);
+    if (!authorized) return Response.json({ code: 'ERP_CREDENTIALS_REJECTED' }, { status: 403 });
+    return response(options.method === 'POST' ? { some_num: 1 } : null);
+  });
+  let onUpdated;
+  const updated = new Promise(resolve => { onUpdated = resolve; });
+  f.providers.onTaskUpdated = async () => onUpdated();
+  await f.workflow.setAutoPaused(false);
+  f.engine.kick();
+  await updated;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.task.automation.state, 'attention');
+  assert.deepEqual(f.task.automation.tags, ['互拓账号授权失败']);
+  assert.match(f.task.automation.error, /我的互拓账号.*检查连接/);
+  assert.equal(f.task.automation.collectionPolling.nextCheckAt, null);
+  f.advance(60000);
+  f.engine.kick();
+  assert.deepEqual(methods, ['GET']);
+
+  authorized = true;
+  f.engine.kick = () => {};
+  await f.engine.retry(f.task.id);
+  await f.engine.step(f.task);
+  assert.deepEqual(methods, ['GET', 'GET', 'POST']);
+  assert.equal(f.task.automation.step, 'collection_wait');
+});
+
+test('待提交时手动重试跳过退避，网关明确未转发后仍能先查后提交', async t => {
+  let checkAvailable = false, gatewayAllowed = false, confirmed = false, posts = 0;
+  const calls = [];
+  const f = await fixture(t, async (url, options) => {
+    if (options.method === 'POST') {
+      calls.push('POST');
+      if (!gatewayAllowed) return Response.json({ code: 'ERP_UNAVAILABLE' }, {
+        status: 503, headers: { 'X-Erp-Request-Forwarded': 'false' }
+      });
+      posts++;
+      return response({ some_num: 1 });
+    }
+    if (url.includes('get-original-images')) return response({});
+    calls.push('GET');
+    return checkAvailable ? response(confirmed ? complete : null) : Response.json({ code: 'ERP_UNAVAILABLE' }, { status: 503 });
+  });
+  f.engine.kick = () => {};
+  await f.engine.step(f.task);
+  assert.deepEqual(calls, ['GET']);
+  const next = f.task.automation.collectionPolling.nextCheckAt;
+  assert.ok(Date.parse(next) > Date.now());
+
+  checkAvailable = true;
+  await f.engine.retry(f.task.id);
+  assert.equal(f.task.automation.collectionPolling.nextCheckAt, null);
+  await f.engine.step(f.task);
+  assert.equal(f.task.automation.collectionExternalId, '');
+  assert.equal(f.task.automation.step, 'collection');
+  assert.equal(posts, 0);
+
+  gatewayAllowed = true;
+  await f.engine.retry(f.task.id);
+  await f.engine.step(f.task);
+  assert.deepEqual(calls, ['GET', 'GET', 'POST', 'GET', 'POST']);
+  assert.equal(posts, 1);
+  assert.equal(f.task.automation.step, 'collection_wait');
+  assert.equal(f.workflow.state.automationPaused, true);
+  confirmed = true;
+  assert.equal((await f.engine.queryCollection(f.task.id)).state, 'ready');
+  assert.equal(f.task.automation.step, 'mapping');
+  assert.equal(posts, 1);
+});
+
 test('原任务与30秒查询计划持久化，重启和旧版超时恢复都只查询原ID',async t=>{
   let posts=0,gets=0;
   const f=await fixture(t,async(_url,options)=>{if(options.method==='POST'){posts++;return response({some_num:1});}gets++;return response(null);});
@@ -60,7 +134,7 @@ test('ERP明确失败、认证错误和记录冲突不会无限重查；人工�
   const f=await fixture(t,async(_url,options)=>{if(options.method==='POST'){posts++;return response({some_num:1});}return auth?new Response(JSON.stringify({code:401}),{status:401}):response(record);});
   await f.engine.step(f.task);record={title:'数据获取失败'};f.advance(30000);
   await assert.rejects(()=>f.engine.step(f.task),error=>error.code==='ERP_COLLECTION_FAILED'&&error.tag==='互拓明确采集失败');assert.equal(f.task.automation.collectionPolling.state,'failed');
-  await f.engine.attention(f.task,'互拓明确采集失败','ERP 标记采集失败');f.engine.resume=async()=>{};await f.engine.retry(f.task.id);assert.equal(f.task.automation.step,'collection_wait');assert.equal(f.task.automation.collectionPolling.nextCheckAt,new Date().toISOString());
+  await f.engine.attention(f.task,'互拓明确采集失败','ERP 标记采集失败');f.engine.continueTask=async()=>{};await f.engine.retry(f.task.id);assert.equal(f.task.automation.step,'collection_wait');assert.equal(f.task.automation.collectionPolling.nextCheckAt,new Date().toISOString());
   record={...complete,externalId:'99999999'};await assert.rejects(()=>f.engine.step(f.task),error=>error.code==='ERP_COLLECTION_MISMATCH');
   auth=true;await assert.rejects(()=>f.engine.step(f.task),error=>error.status===401);assert.equal(posts,1);
 });

@@ -1,6 +1,17 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {chromium}=require('playwright');
 const {scrapeBuyerPage}=require('../buyer-page');
+
+test('四平台颜色图片跟随SKU标签采集，不按图集位置猜颜色',{timeout:20000},async t=>{
+ const browser=await chromium.launch({channel:'chromium',headless:true});t.after(()=>browser.close());const page=await browser.newPage();
+ const fixtures=[
+  ['wsy','https://cs.wsy.com/item.htm?id=12345678','<div id="J_TSaleProp"><a><img src="https://imgcdn.wsy.com/blue.jpg">宝蓝色</a><a>黑色</a></div>'],
+  ['qcc','https://www.17qcc.com/item/1234567.html','<div class="J_clr"><a title="宝蓝色"><img data-original="https://pics.17qcc.com/blue.jpg">蓝</a><a title="黑色">黑</a></div>'],
+  ['zwd','https://gz.17zwd.com/item/12345678','<div class="index-goodsParamsWrapper-hash"><div>颜色分类：宝蓝色 黑色</div></div><div class="index-introSkuWrapper-hash"><a title="宝蓝色"><img src="https://img01-gms.17zwd.com/blue.jpg"></a><a title="黑色"></a></div>'],
+  ['e3hui','https://www.e3hui.cn/product/egmogcs.html','<ul class="sku-wrap"><li class="sku-warp-li" data-color="宝蓝色"><img src="https://e3h.i.ximgs.net/blue.jpg"></li><li class="sku-warp-li" data-color="黑色"></li></ul>']
+ ];
+ for(const [platform,url,html] of fixtures){await page.route(url,route=>route.fulfill({contentType:'text/html; charset=utf-8',body:'<h1>针织衫</h1>'+html+'<div class="recommend"><div id="J_TSaleProp"><a>红色<img src="https://imgcdn.wsy.com/wrong.jpg"></a></div></div>'}));await page.goto(url);const result=await page.evaluate(scrapeBuyerPage,{platform,pageRole:'supplier'});assert.equal(result.colorOptions[0].name,'宝蓝色',platform);assert.match(result.colorOptions[0].image,/blue\.jpg$/);assert.equal(result.colorOptions.find(r=>r.name==='黑色').image,'');assert.ok(!result.colorOptions.some(r=>r.name==='红色'));assert.ok(result.images.includes(result.colorOptions[0].image));}
+});
 const {supplierMaterialInfo,mergeStructuredSupplierFacts,validateSupplierFacts}=require('../desktop/buyer-evidence');
 
 test('网商园店铺副标题是真实档口名，主标题位置单独保留且不取推荐商家',{timeout:15000},async t=>{

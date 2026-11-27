@@ -1,4 +1,4 @@
-const REGIONS=Object.freeze({GZ:'广州',QZ:'泉州 / 石狮',CS:'常熟',JX:'嘉兴'});
+const REGIONS=Object.freeze({GZ:'广州',QZ:'泉州 / 石狮',CS:'常熟',HZ:'杭州',JX:'嘉兴'});
 function parseProductCode(value){
   const raw=String(value??'').trim().normalize('NFKC'),parts=raw.split('-').map(part=>part.trim());
   if(parts.length<4)return null;

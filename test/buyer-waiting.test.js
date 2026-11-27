@@ -95,13 +95,14 @@ test('插件已领取但采集未回执也有截止时间；单件失败不阻�
   assert.equal(task.automation.state,'attention');
   await providers.recover(task);
 });
-test('供应平台登录未完成时重试重搜平台而不复用旧候选和旧识别结果',async t=>{
+test('供应平台未完成时仅显式补搜该平台，保留旧候选和原比对批次',async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'buyer-platform-retry-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
   const workflow=new BuyerWorkflow({dataDir:dir});await workflow.load();const created=await workflow.create({sourceType:'douyin',sourceUrl:'https://v.douyin.com/test/'}),task=workflow.task(created.id),oldJob='19604642-cd8f-4885-bd91-eabffb74e339';
   await workflow.patchAutomation(task.id,{enabled:true,state:'attention',step:'supplier_compare',platformResults:[{key:'qcc',phase:'complete'},{key:'wsy',phase:'failed',message:'请先登录'}],searchCandidates:[{id:'old'}],supplierCandidates:[{id:'old'}],checkpoints:{search:{commandId:'old-search',result:{items:[{id:'old'}]}},supplierComparison:{jobId:oldJob,result:{status:'partial',items:[{id:'old'}]}}}});
-  const bridge={snapshot:()=>({jobs:[{id:oldJob,status:'partial'}]}),failBuyerBrowserCommand:async()=>true,retry:async()=>{throw Error('登录失败后应重新搜平台，而不是只重试旧模型输入');}};
-  const providers=createBuyerProviders({workflow,bridge,settings:{},model:()=>null,signal:new AbortController().signal}),recovered=await providers.recover(task);
-  assert.equal(recovered.step,'supplier_search');assert.deepEqual(recovered.searchCandidates,[]);assert.deepEqual(recovered.platformResults,[]);assert.deepEqual(recovered.supplierCandidates,[]);assert.deepEqual(recovered.checkpoints,{});
+  const bridge={snapshot:()=>({jobs:[{id:oldJob,status:'complete'}]}),failBuyerBrowserCommand:async()=>true};
+  const providers=createBuyerProviders({workflow,bridge,settings:{},model:()=>null,signal:new AbortController().signal}),recovered=await providers.prepareSupplierSearchRetry(task,['wsy']);
+  assert.equal(recovered.checkpoints.supplierComparison.jobId,oldJob);assert.deepEqual(recovered.checkpoints.search.platforms,['wsy']);assert.equal(recovered.checkpoints.search.result,undefined);assert.deepEqual(task.automation.searchCandidates,[{id:'old'}]);assert.equal(task.automation.platformResults[0].phase,'complete');assert.deepEqual(recovered.supplierSearchRetry.platforms,['wsy']);
+  const ordinary=await providers.recover(task);assert.equal(ordinary.step,undefined);assert.equal(ordinary.checkpoints.supplierComparison.jobId,oldJob);assert.ok(ordinary.checkpoints.search.result);
 });
 
 test('未读取到主图不再因建议核对登录而误标平台登录；明确登录要求仍保留原分类',async t=>{

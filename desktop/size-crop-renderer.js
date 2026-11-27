@@ -1,0 +1,30 @@
+window.SizeCropUI=(()=>{
+ let dialog,identity=0;
+ function open({loadSource,onSave}){
+  if(dialog?.open)return;
+  if(!dialog){dialog=document.createElement('dialog');dialog.id='buyerSizeCropDialog';dialog.className='size-crop-dialog';dialog.setAttribute('aria-label','裁切供应商尺码表');document.body.append(dialog);}
+  const epoch=++identity;let source=null,rect=null,saving=false,scale=1,mode='fit',drag=null;
+  dialog.innerHTML='<div class="section-heading"><div><h2>裁切尺码表</h2><small>拖动框选尺码表，保留完整表头、尺码与数值。滚动查看长图；原图保留。</small></div><button type="button" class="size-crop-close secondary">取消</button></div><div class="size-crop-tools"><button type="button" data-crop-zoom="fit">整图</button><button type="button" data-crop-zoom="width">适应宽度</button><button type="button" data-crop-zoom="out">缩小</button><output class="size-crop-scale"></output><button type="button" data-crop-zoom="in">放大</button><button type="button" data-crop-zoom="actual">原尺寸100%</button><button type="button" class="size-crop-reset">重新框选</button></div><div class="size-crop-stage"><div class="size-crop-canvas"><img alt="待裁切的供应商原始图片" draggable="false"><div class="size-crop-selection" hidden></div></div></div><div class="size-crop-bottom"><div class="size-crop-fields"><label>左<input name="left" type="number" min="0" step="1"></label><label>上<input name="top" type="number" min="0" step="1"></label><label>宽<input name="width" type="number" min="32" step="1"></label><label>高<input name="height" type="number" min="32" step="1"></label><small>原图像素，可精确调整范围</small></div><p class="size-crop-message" role="status">正在读取原始图片…</p><button type="button" class="size-crop-save" disabled>保存裁切并选为尺码图</button></div>';
+  const stage=dialog.querySelector('.size-crop-stage'),canvas=dialog.querySelector('.size-crop-canvas'),img=canvas.querySelector('img'),selection=canvas.querySelector('.size-crop-selection'),message=dialog.querySelector('.size-crop-message'),save=dialog.querySelector('.size-crop-save'),fields=[...dialog.querySelectorAll('.size-crop-fields input')],zooms=[...dialog.querySelectorAll('[data-crop-zoom]')];
+  function valid(){return source&&rect&&['left','top','width','height'].every(key=>Number.isInteger(rect[key]))&&rect.width>=32&&rect.height>=32&&rect.left>=0&&rect.top>=0&&rect.left+rect.width<=source.width&&rect.top+rect.height<=source.height;}
+  function draw(){
+   selection.hidden=!rect;if(rect){Object.assign(selection.style,{left:img.offsetLeft+rect.left*scale+'px',top:img.offsetTop+rect.top*scale+'px',width:rect.width*scale+'px',height:rect.height*scale+'px'});for(const input of fields)if(document.activeElement!==input)input.value=rect[input.name];}
+   save.disabled=saving||!valid();dialog.querySelector('.size-crop-scale').textContent=source?Math.round(scale*100)+'%':'';
+  }
+  function layout(){if(!source)return;const w=source.width*scale,h=source.height*scale;canvas.style.width=Math.max(stage.clientWidth,w+24)+'px';canvas.style.height=Math.max(stage.clientHeight,h+24)+'px';Object.assign(img.style,{width:w+'px',height:h+'px',left:(Math.max(stage.clientWidth,w+24)-w)/2+'px',top:(Math.max(stage.clientHeight,h+24)-h)/2+'px'});draw();}
+  function zoom(action){if(!source||saving)return;mode=action;const oldTop=stage.scrollTop,oldScale=scale;
+   scale=action==='fit'?Math.min((stage.clientWidth-24)/source.width,(stage.clientHeight-24)/source.height):action==='width'?(stage.clientWidth-24)/source.width:action==='actual'?1:scale*(action==='in'?1.25:.8);scale=Math.max(.01,Math.min(5,scale));layout();stage.scrollTop=action==='fit'?0:oldTop*scale/oldScale;
+  }
+  function point(event){const bounds=img.getBoundingClientRect();return{x:Math.round(Math.max(0,Math.min(source.width,(event.clientX-bounds.left)/scale))),y:Math.round(Math.max(0,Math.min(source.height,(event.clientY-bounds.top)/scale)))};}
+  canvas.addEventListener('pointerdown',event=>{if(!source||saving||event.button!==0)return;const p=point(event);drag=p;canvas.setPointerCapture(event.pointerId);rect={left:p.x,top:p.y,width:0,height:0};draw();event.preventDefault();});
+  canvas.addEventListener('pointermove',event=>{if(!drag)return;const p=point(event);rect={left:Math.min(p.x,drag.x),top:Math.min(p.y,drag.y),width:Math.abs(p.x-drag.x),height:Math.abs(p.y-drag.y)};draw();});
+  canvas.addEventListener('pointerup',()=>{drag=null;if(rect)message.textContent=valid()?`已选 ${rect.width} × ${rect.height} 像素；保存后只使用该区域。`:'框选区域太小，请至少选择32×32像素';});canvas.addEventListener('pointercancel',()=>{drag=null;});
+  for(const input of fields)input.addEventListener('input',()=>{rect=Object.fromEntries(fields.map(input=>[input.name,Number(input.value)]));draw();message.textContent=valid()?'可保存当前框选区域':'范围超出原图或小于32×32像素，请调整';});
+  for(const button of zooms){button.disabled=true;button.onclick=()=>zoom(button.dataset.cropZoom);}
+  dialog.querySelector('.size-crop-reset').onclick=()=>{if(saving)return;rect=null;fields.forEach(input=>input.value='');draw();message.textContent='请重新拖动框选尺码表';};dialog.querySelector('.size-crop-close').onclick=()=>{if(!saving)dialog.close();};dialog.oncancel=event=>{if(saving)event.preventDefault();};
+  save.onclick=async()=>{if(saving||!valid())return;saving=true;draw();message.textContent='正在保存尺码裁切…';try{await onSave(source.token,{...rect});if(dialog.open&&epoch===identity)dialog.close();}catch(error){message.textContent=String(error.message||error);}finally{saving=false;draw();}};
+  dialog.showModal();void loadSource().then(result=>{if(!dialog.open||epoch!==identity)return;source=result;img.onload=()=>{if(!dialog.open||epoch!==identity)return;zooms.forEach(button=>button.disabled=false);zoom('fit');message.textContent=`原图 ${source.width} × ${source.height} 像素。拖动框选底部尺码表，可放大后精确调整。`;};img.src=result.image;}).catch(error=>{if(dialog.open&&epoch===identity)message.textContent='原图读取失败：'+String(error.message||error);});
+  const observer=new ResizeObserver(()=>{if(source){if(mode==='fit')zoom('fit');else layout();}});observer.observe(stage);dialog.addEventListener('close',()=>{observer.disconnect();identity++;img.removeAttribute('src');},{once:true});
+ }
+ return{open};
+})();

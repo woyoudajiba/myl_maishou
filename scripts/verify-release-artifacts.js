@@ -24,7 +24,7 @@ for (const file of ['desktop/buyer-draft-view.js', 'desktop/buyer-drafts-rendere
 let appSourceFiles = 0;
 for (const item of asar.listPackage(bundle)) {
   const file = item.replace(/\\/g, '/').replace(/^\//, '');
-  if (file.includes('node_modules/') || !/\.(?:js|mjs|html|css)$/.test(file)) continue;
+  if (file.includes('node_modules/') || !/\.(?:[cm]?js|html|css)$/.test(file)) continue;
   const source = path.join(root, file);
   if (fs.existsSync(source) && fs.statSync(source).isFile()) {
     same(fs.readFileSync(source), asar.extractFile(bundle, path.normalize(file)), file);
@@ -47,9 +47,15 @@ assert.equal(hash(installer, 'sha512', 'base64'), latest.files[0].sha512);
 for (const file of ['ProductComparison.exe', 'resources/app.asar']) {
   same(fs.readFileSync(path.join(qa, 'installer-payload', file)), fs.readFileSync(path.join(release, 'win-unpacked', file)), `Installer payload: ${file}`);
 }
+const guidePath = path.join('docs', 'mcp', '买手-MCP接入.md');
+const guide = fs.readFileSync(path.join(root, guidePath));
+for (const appDir of [path.join(release, 'win-unpacked'), path.join(qa, 'installer-payload')]) {
+  same(guide, fs.readFileSync(path.join(appDir, 'resources', guidePath)), 'Bundled MCP guide');
+}
 const report = {
   version: display, updateVersion: canonical, dependencies, appSourceFilesVerified: appSourceFiles,
   extensionSourceFilesVerified: extensionFiles.length, installerPayloadMatchesTestedExecutable: true,
+  bundledMcpGuideMatchesSource: true,
   installer: { size: installer.length, sha256: hash(installer), sha512: latest.files[0].sha512 },
   extension: { sha256: hash(fs.readFileSync(path.join(release, extensionName))) }
 };

@@ -3,7 +3,9 @@
   const key = 'core.session';
   const extension = location.protocol === 'chrome-extension:' && globalThis.chrome?.storage;
   if (extension) { const manifest = chrome.runtime.getManifest(); $('version').textContent = `v${manifest.version_name || manifest.version}`; }
-  const defaultSelected = () => ['wsy', 'zwd', 'qcc', 'e3hui'].filter(key => Object.prototype.hasOwnProperty.call(FindTransport.platforms, key));
+  let candidateFilters=FindCandidatePolicy.defaults();
+  const visibleCandidate=item=>FindCandidatePolicy.visible(item,candidateFilters);
+  const defaultSelected = () => FindCandidatePolicy.enabledPlatforms(['wsy', 'zwd', 'qcc', 'e3hui'],candidateFilters).filter(key => Object.prototype.hasOwnProperty.call(FindTransport.platforms, key));
   const initialState = () => ({ queryId: '', queryName: '', searchGroupId: '', thumbnail: '', fingerprint: '', base64: '', goodsId: '', mode: 'select', searchMode: 'top', reviewMode: 'manual', baseline: '', reduction: 5, raw: [], total: null, phase: 'idle', message: '', searched: false, selected: defaultSelected(), selectionCustomized: false, platforms: {} });
   const imageData = value => typeof value === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(value) && value.length <= 8 * 1024 * 1024 ? value : '';
   const selectedPlatforms = value => {
@@ -40,6 +42,7 @@
   function renderPlatforms() {
     const root = $('platforms'); root.replaceChildren();
     for (const [key, config] of Object.entries(FindTransport.platforms)) {
+      if(!FindCandidatePolicy.enabledPlatforms([key],candidateFilters).length)continue;
       const record = state.platforms[key];
       const row = document.createElement('span'); row.className = 'platform-status';
       const text = document.createElement('span');
@@ -94,6 +97,7 @@
       const response = await fetch(`${endpoint}/v1/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Desktop-Token': pairingCode }, body: '{}', credentials: 'omit', signal: AbortSignal.timeout(5000) });
       const result = await response.json();
       if (!response.ok || !result?.ok) throw new Error(result?.error || `本机连接失败（HTTP ${response.status}）`);
+      candidateFilters=FindCandidatePolicy.normalize(result.candidateFilters);
       desktopConnection = { endpoint, token: pairingCode, connected: true };
       savedDesktopPair = { endpoint, token: pairingCode };
       await chrome.storage.local.set({ productComparisonDesktop: savedDesktopPair, productComparisonDesktopEnabled: $('sendToDesktop').checked });
@@ -117,6 +121,7 @@
       const response = await fetch(`${endpoint}/v1/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Desktop-Token': savedDesktopPair.token }, body: '{}', credentials: 'omit', signal: AbortSignal.timeout(2500) });
       const result = await response.json();
       if (!response.ok || !result?.ok) throw new Error(result?.error || '配对码已失效，请重新连接');
+      candidateFilters=FindCandidatePolicy.normalize(result.candidateFilters);
       desktopConnection = { endpoint, token: savedDesktopPair.token, connected: true };
       clearInterval(autoPairTimer);
       void chrome.runtime.sendMessage({ type: 'PROCESS_DESKTOP_BROWSER_WORKFLOW' }).catch(() => {});
@@ -258,7 +263,7 @@
   }
   function renderResults() {
     let result;
-    try { result = FindCore.evaluate(state.raw, state); }
+    try { result = FindCore.evaluate(state.raw.filter(visibleCandidate), state); }
     catch (error) {
       $('results').hidden = true; $('results').querySelector('tbody').innerHTML = ''; $('summary').textContent = '';
       $('empty').hidden = false; $('empty').textContent = error.message;
@@ -266,6 +271,7 @@
       return;
     }
     const { kept, excluded } = result;
+    const hiddenBySettings=state.raw.filter(item=>!visibleCandidate(item)).length;
     const scoreThreshold = FindReview.exclusionThreshold(state.raw);
     const scoreExcluded = excluded.filter(item => item.scoreExcluded);
     const reviewable = [...kept, ...scoreExcluded];
@@ -275,15 +281,17 @@
     $('reviewNext').disabled = busy || connectionBusy || !reviewable.some(item => !FindReview.belowThreshold(item, state.raw) && FindReview.comparison(item) && !FindReview.decision(item));
     $('results').hidden = !visible.length;
     $('empty').hidden = !!visible.length;
-    const needsManual = Object.values(state.platforms).some(platform => platform.phase === 'manual_required');
+    const enabledRecords=Object.entries(state.platforms).filter(([key])=>FindCandidatePolicy.enabledPlatforms([key],candidateFilters).length);
+    const needsManual = enabledRecords.some(([,platform]) => platform.phase === 'manual_required');
     $('empty').textContent = state.searched ? (state.phase === 'failed' ? '搜索失败，未取得本次可靠结果。' : needsManual ? '自动平台没有符合条件的候选；可打开辅助平台登录并手动搜图。' : state.phase === 'partial' ? '已成功平台没有符合条件的候选；其余平台失败，搜索不完整。' : '没有符合条件的候选。') : state.phase === 'platform_search' ? '搜索进行中，平台完成后会更新这里。' : '尚未搜索。';
     if (!filtered.length && state.phase !== 'failed') $('empty').textContent = $('reviewFilter').value === 'final' ? '当前没有有效结论；人工模式需先审核模型建议。' : $('reviewFilter').value === 'excluded' ? '当前没有已排除的结果。' : $('reviewFilter').value === 'pending' ? '当前没有待人工审核的商品。' : '没有符合条件的候选。';
-    const platformRecords = Object.values(state.platforms).filter(record => record?.phase && record.phase !== 'not_selected');
+    const platformRecords = enabledRecords.map(([,record])=>record).filter(record => record?.phase && record.phase !== 'not_selected');
     const receivedCounts = platformRecords.map(record => Array.isArray(record.items) ? record.items.length : 0);
     const coverageText = receivedCounts.length && receivedCounts.every(count => count === receivedCounts[0])
       ? `${platformRecords.length} 个平台各收到 ${receivedCounts[0]} 条候选`
-      : `平台覆盖：${Object.entries(state.platforms).map(([key, record]) => `${FindTransport.platforms[key]?.name || key} ${Array.isArray(record.items) ? record.items.length : 0} 条`).join('，')}`;
+      : `平台覆盖：${enabledRecords.map(([key, record]) => `${FindTransport.platforms[key]?.name || key} ${Array.isArray(record.items) ? record.items.length : 0} 条`).join('，')}`;
     $('summary').textContent = state.searched && state.phase !== 'failed' ? `实际收到 ${state.raw.length} 条，${coverageText}；条件通过 ${kept.length} 条，淘汰 ${excluded.length} 条；显示 ${visible.length} 条${state.total != null ? `（平台报告总量 ${state.total}，不代表全部已返回）` : ''}。` : '';
+    if(hiddenBySettings)$('summary').textContent+=' 设置隐藏 '+hiddenBySettings+' 条，原候选保留。';
     if (state.searched && kept.length) {
       const counts = Object.entries(FindVision.labels).map(([verdict, label]) => `${label} ${kept.filter(item => FindReview.effective(item, state.reviewMode) === verdict).length} 条`);
       const unavailable = kept.filter(item => item.imageSimilaritySource !== FindVision.algorithm || !item.visualComparison).length;
@@ -320,6 +328,7 @@
     $('stopSearch').disabled = !busy || initializing;
     const unrecognized = state.raw.some(item => !FindReview.comparison(item) && item.imageSimilarityStatus !== 'delegated');
     $('compareAgain').disabled = busy || connectionBusy || !extension || !state.searched || !unrecognized || ($('sendToDesktop').checked && !desktopConnection.connected);
+    for(const input of document.querySelectorAll('#platformChoices input')){const hidden=!FindCandidatePolicy.enabledPlatforms([input.value],candidateFilters).length;if(input.closest('label'))input.closest('label').hidden=hidden;if(hidden)input.checked=false;}
     document.querySelectorAll('#visionSettings input,#visionSettings select,#visionSettings button').forEach(el => { el.disabled = busy || connectionBusy; });
     $('checkConnection').disabled = initializing || busy || connectionBusy;
     document.querySelectorAll('[data-connection-platform]').forEach(button => { button.disabled = initializing || busy || connectionBusy || !extension; });
@@ -331,18 +340,25 @@
     $('reviewMode').disabled = busy || connectionBusy;
     document.querySelectorAll('[data-review-index]').forEach(button => { button.disabled = busy || connectionBusy; });
     let reviewable = [];
-    try { const result = FindCore.evaluate(state.raw, state); reviewable = [...result.kept, ...result.excluded.filter(item => item.scoreExcluded)]; } catch { /* Invalid cost inputs have no reviewable results. */ }
+    try { const result = FindCore.evaluate(state.raw.filter(visibleCandidate), state); reviewable = [...result.kept, ...result.excluded.filter(item => item.scoreExcluded)]; } catch { /* Invalid cost inputs have no reviewable results. */ }
     $('reviewNext').disabled = busy || connectionBusy || !reviewable.some(item => !FindReview.belowThreshold(item, state.raw) && FindReview.comparison(item) && !FindReview.decision(item));
     document.querySelectorAll('[name=mode],[name=searchMode],#goodsId,#baseline,#reduction,#platformChoices input').forEach(el => { el.disabled = busy || connectionBusy; });
     $('costFields').hidden = state.mode !== 'optimize';
     $('sourceImage').hidden = !state.base64; if (state.base64) $('sourceImage').src = state.base64; else $('sourceImage').removeAttribute('src');
     workspace?.render();
   }
+  async function refreshCandidateFilters(){
+    if(!desktopConnection.connected)return;
+    try{const response=await fetch(desktopConnection.endpoint+'/v1/candidate-policy',{headers:{'X-Desktop-Token':desktopConnection.token},credentials:'omit',signal:AbortSignal.timeout(5000)});if(response.ok){const body=await response.json();candidateFilters=FindCandidatePolicy.normalize(body.candidateFilters);}}
+    catch{ /* Last paired rules remain in force while the desktop is unreachable. */ }
+  }
   async function run(reviewOnly = false, fromBatch = false) {
     if (busy || connectionBusy || (workspace?.running() && !fromBatch)) return;
     if (reviewOnly && $('sendToDesktop').checked && !desktopConnection.connected) { status('failed', '请先连接桌面端，再确认识别。'); return; }
     if (!extension) { status('failed', '这是本地文件预览，请从浏览器中的扩展图标打开工作台。'); return; }
-    Object.assign(state, inputs()); state.selected = selectedPlatforms(Array.from(document.querySelectorAll('#platformChoices input:checked'), el => el.value));
+    await refreshCandidateFilters();
+    if(busy||connectionBusy||(workspace?.running()&&!fromBatch))return;
+    Object.assign(state, inputs()); state.selected = FindCandidatePolicy.enabledPlatforms(selectedPlatforms(Array.from(document.querySelectorAll('#platformChoices input:checked'), el => el.value)),candidateFilters);
     if (!reviewOnly) state.selectionCustomized = true;
     try { FindCore.evaluate([], state); if (!state.base64) throw new Error('input：请先提供图片'); if (!reviewOnly && !state.selected.length) throw new Error('input：至少选择一个平台'); }
     catch (error) { status('input_invalid', error.message); renderResults(); return; }
@@ -368,7 +384,7 @@
       }
     };
     const enqueueScore = items => {
-      const fresh = FindCore.evaluate(items || [], state).kept.filter(item => {
+      const fresh = FindCore.evaluate((items || []).filter(visibleCandidate), state).kept.filter(item => {
         if (item.imageSimilarityStatus === 'compared' && item.visualComparison) return false;
         const key = scoreKey(item);
         if (scoreKeys.has(key)) return false;
@@ -453,7 +469,7 @@
       }
       if (sendToDesktop && reviewOnly) {
         const allItems = reviewOnly ? state.raw : Object.values(state.platforms).flatMap(record => record.items || []);
-        const filtered = FindCore.evaluate(allItems, state).kept;
+        const filtered = FindCore.evaluate(allItems.filter(visibleCandidate), state).kept;
         const pending = reviewOnly ? filtered.filter(item => !(item.imageSimilarityStatus === 'compared' && item.visualComparison) && item.imageSimilarityStatus !== 'delegated') : filtered;
         const sendItems = pending.slice(0, FindVision.maxCandidatesPerRun);
         const overflow = pending.slice(FindVision.maxCandidatesPerRun);
@@ -548,9 +564,13 @@
   if (extension) chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if(message?.type==='PRODUCT_COMPARISON_BUYER_SEARCH'){
       if(sender.id!==chrome.runtime.id||!message.command||!imageData(message.command.imageData)){sendResponse({ok:false,error:'自动买手图搜请求无效'});return false;}
+      candidateFilters=FindCandidatePolicy.normalize(message.command.candidateFilters);
+      const platforms=message.command.platforms??['wsy','zwd','qcc','e3hui'];
+      if(!Array.isArray(platforms)||!platforms.length||platforms.length>4||platforms.some(key=>!['wsy','zwd','qcc','e3hui'].includes(key))||message.command.searchRequestId&&!message.command.platforms){sendResponse({ok:false,error:'平台补搜范围无效，不会搜索全部网站'});return false;}
+      const enabled=FindCandidatePolicy.enabledPlatforms(platforms,candidateFilters);if(!enabled.length){sendResponse({ok:false,error:'所选网站已在设置隐藏，未发起搜索'});return false;}
       if(initializing||busy||workspace.running()){sendResponse({ok:false,error:'浏览器工作台正忙，请稍后继续'});return false;}
       busy=true;controls();
-      void FindTransport.searchAll(message.command.imageData,message.command.id,['wsy','zwd','qcc','e3hui'],()=>{}, {mode: message.command.searchMode || 'top'}).then(result=>sendResponse({ok:true,result}),error=>sendResponse({ok:false,error:String(error.message||error).slice(0,180)})).finally(()=>{busy=false;controls();});
+      void FindTransport.searchAll(message.command.imageData,message.command.id,[...new Set(enabled)],()=>{}, {mode: message.command.searchMode || 'top'}).then(result=>sendResponse({ok:true,result}),error=>sendResponse({ok:false,error:String(error.message||error).slice(0,180)})).finally(()=>{busy=false;controls();});
       return true;
     }
     if (message?.type !== 'PRODUCT_COMPARISON_DESKTOP_SEARCH') return false;
@@ -559,7 +579,7 @@
     }
     if (initializing || busy || workspace.running()) { sendResponse({ ok: false, error: '浏览器工作台正忙，请稍后自动重试' }); return false; }
     void (async () => {
-      const selected = Object.keys(FindTransport.platforms);
+      const selected = FindCandidatePolicy.enabledPlatforms(Object.keys(FindTransport.platforms),candidateFilters);
       const added = await workspace.addDataUrl(message.command.imageData, (message.command.queryName || '商品') + '-主图.jpg', selected);
       if (!added?.queryId) throw new Error('商品主图没有导入工作台');
       sendResponse({ ok: true, queryId: added.queryId, imported: added.imported });
@@ -610,7 +630,7 @@
   $('results').addEventListener('click', event => { const button = event.target.closest('[data-review-index]'); if (button) openReview(Number(button.dataset.reviewIndex)); });
   $('excludedRows').addEventListener('click', event => { const button = event.target.closest('[data-review-index]'); if (button) openReview(Number(button.dataset.reviewIndex)); });
   $('reviewNext').addEventListener('click', () => {
-    const result = FindCore.evaluate(state.raw, state);
+    const result = FindCore.evaluate(state.raw.filter(visibleCandidate), state);
     const item = result.kept.sort((a,b) => FindReview.compare(a,b,state.reviewMode)).find(item => FindReview.comparison(item) && !FindReview.decision(item));
     if (item) openReview(reviewIndex(item));
   });

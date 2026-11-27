@@ -46,6 +46,12 @@ test('买手资料目录必须使用绝对路径且按账号设置持久化',asy
   const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'buyer-root-setting-'));t.after(()=>fs.rm(dataDir,{recursive:true,force:true}));const settings=new BuyerSettings({dataDir,storage});await settings.load();
   await assert.rejects(settings.save({productRootDir:'relative-folder'}),/绝对路径/);const root=path.resolve(dataDir,'买手');await settings.save({productRootDir:root});assert.equal(settings.snapshot().productRootDir,root);const restored=new BuyerSettings({dataDir,storage});await restored.load();assert.equal(restored.snapshot().productRootDir,root);
 });
+test('DeepSeek备用模型只保存模型编号，用户配置加密文件中不写备用API密钥',async t=>{
+ const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'buyer-model-fallback-'));t.after(()=>fs.rm(dataDir,{recursive:true,force:true}));const settings=new BuyerSettings({dataDir,storage});await settings.load();const fallbackId='e1f9c719-90ad-4639-aa8a-80bb4ff9f4c3';
+ await settings.save({mappingFallbackModelId:fallbackId});assert.equal(settings.snapshot().mappingFallbackModelId,fallbackId);
+ const restored=new BuyerSettings({dataDir,storage});await restored.load();assert.equal(restored.snapshot().mappingFallbackModelId,fallbackId);assert.doesNotMatch(await fs.readFile(restored.file,'utf8'),/deepseek-api-secret/);
+ await restored.save({mappingFallbackModelId:''});assert.equal(restored.snapshot().mappingFallbackModelId,'');
+});
 test('TDL 登录后自动同步服务端互拓映射，不把互拓密码写入桌面快照',async t=>{
   const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'buyer-managed-'));t.after(()=>fs.rm(dataDir,{recursive:true,force:true}));const previous=global.fetch;global.fetch=async(url,options)=>{assert.equal(url,'https://wsfile.cn/maishou/api/erp-config/me');assert.equal(options.headers.Authorization,'Bearer tdl-token');return Response.json({ready:true,config:{baseUrl:'https://wsfile.cn/maishou/api',tenantId:'managed',username:'erp-buyer',company:'厦门',buyerName:'采购员'}});};
   try{const settings=new BuyerSettings({dataDir,storage});await settings.load();const snapshot=await settings.syncManaged('tdl-token');assert.equal(snapshot.configured,true);assert.equal(snapshot.managed,true);assert.equal(snapshot.managedUsername,'erp-buyer');assert.equal(Object.hasOwn(snapshot,'erpToken'),false);assert.equal(Object.hasOwn(snapshot,'erpPassword'),false);}finally{global.fetch=previous;}

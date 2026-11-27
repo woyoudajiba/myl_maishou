@@ -1,6 +1,6 @@
 {
   "name": "product-comparison-desktop",
-  "version": "26.11.16",
+  "version": "26.11.25",
   "private": true,
   "main": "main.js",
   "scripts": {
@@ -12,11 +12,14 @@
     "electron-builder": "^26.18.0"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@xmldom/xmldom": "0.9.12",
     "adm-zip": "0.6.1",
     "electron-updater": "6.8.11",
+    "markdown-it": "15.0.3",
     "playwright-core": "1.62.1",
-    "sharp": "0.35.5"
+    "sharp": "0.35.5",
+    "zod": "4.3.6"
   },
   "build": {
     "appId": "com.productcomparison.desktop",
@@ -24,13 +27,15 @@
     "artifactName": "ProductComparison-${version}-${arch}.${ext}",
     "electronVersion": "45.0.0",
     "electronDist": "node_modules/electron/dist",
-    "buildVersion": "26.11.16.2",
+    "buildVersion": "26.11.25.5",
     "directories": {
       "app": ".build-app",
       "output": "release"
     },
     "files": [
       "desktop/**/*",
+      "maishou-service/agent-memory-contract.js",
+      "candidate-policy.js",
       "review.js",
       "taobao-sales.js",
       "review-ui.js",
@@ -73,8 +78,8 @@
     ],
     "detectUpdateChannel": false,
     "releaseInfo": {
-      "releaseName": "26.11.16-v2",
-      "releaseNotes": "商品资料完整后跳过草稿，直接保存到正式互拓待审核，最终审核上架仍在互拓完成。网商园真实店名与档口位置分开提取；从互拓完整供应商目录自动匹配店名、缩写和仓库，旧任务也可恢复名称对应关系。模型统一填写类别、字典和动态属性，自动补齐可修正项，软件可查看候选及依据。新增前保存提交检查点，超时或重启后只回查原商品，防止重复创建。正式互拓接口授权自动刷新，业务401与桌面登录状态分开处理。"
+      "releaseName": "26.11.25-v5",
+      "releaseNotes": "互拓待办和买手 MCP 支持核对并补填原淘宝商品的尺码，保存前会提示缺少交集等待办。尺码通常取双方交集，淘宝在共同尺码之间断码时，会补入档口实际可供且有互拓字典对应的尺码，并标明本次补入的尺码。"
     }
   }
 }

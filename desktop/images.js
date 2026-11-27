@@ -19,7 +19,8 @@ async function validatePublicImageUrl(value) {
   const url = new URL(value);
   if (url.protocol !== 'https:' || url.username || url.password || url.port) throw new Error('仅允许公开 HTTPS 图片地址');
   const host = url.hostname.toLowerCase();
-  const approved = /(^|\.)wsy\.com$|(^|\.)17qcc\.com$|(^|\.)17zwd\.com$|(^|\.)e3hui\.com$|(^|\.)e3hui\.cn$|(^|\.)alicdn\.com$|(^|\.)taobaocdn\.com$|(^|\.)tbcdn\.cn$|(^|\.)ecombdimg\.com$|(^|\.)byteimg\.com$|(^|\.)douyinpic\.com$/.test(host) || ['e3h.i.ximgs.net', 'aodo.i.ximgs.net'].includes(host);
+  const erpImage = host === 'hutuo-erp.oss-cn-shenzhen.aliyuncs.com' && /^\/info\/\d{8}\/[a-f0-9]+\.(?:jpe?g|png|webp)$/i.test(url.pathname);
+  const approved = erpImage || /(^|\.)wsy\.com$|(^|\.)17qcc\.com$|(^|\.)17zwd\.com$|(^|\.)e3hui\.com$|(^|\.)e3hui\.cn$|(^|\.)alicdn\.com$|(^|\.)taobaocdn\.com$|(^|\.)tbcdn\.cn$|(^|\.)ecombdimg\.com$|(^|\.)byteimg\.com$|(^|\.)douyinpic\.com$/.test(host) || ['e3h.i.ximgs.net', 'aodo.i.ximgs.net'].includes(host);
   if (!approved) throw new Error('候选图片域名不在已接入平台范围内');
   const addresses = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true, verbatim: true });
   if (!addresses.length || addresses.some(record => isPrivateAddress(record.address))) throw new Error('拒绝访问本机或局域网图片地址');
@@ -87,9 +88,19 @@ async function downloadImagePreview(url, signal, { transport = (...args) => fetc
     .resize({ width: 420, height: 420, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 78 }).toBuffer({ resolveWithObject: true });
   return { dataUrl: `data:image/jpeg;base64,${result.data.toString('base64')}`, sourceUrl, width: result.info.width, height: result.info.height };
 }
+async function downloadCropSource(url,signal,{transport=(...args)=>fetch(...args)}={}){
+  let last;
+  for(const source of policy.sources(url))try{
+    const {buffer}=await download(source,signal,transport);
+    const result=await sharp(buffer,{limitInputPixels:50000000}).rotate().flatten({background:'#ffffff'}).png().toBuffer({resolveWithObject:true});
+    if(result.data.length>16*1024*1024)throw Error('原始图片解码后超过16MB，无法裁切');
+    return{buffer:result.data,width:result.info.width,height:result.info.height};
+  }catch(error){if(signal?.aborted)throw error;last=error;}
+  throw last||Error('原始图片读取失败');
+}
 async function validateQuery(dataUrl) {
   const metadata = await dimensions(Buffer.from(String(dataUrl).split(',')[1] || '', 'base64'));
   const reason = policy.qualityError(metadata.width, metadata.height);
   if (reason) throw new Error(`原图${reason}`);
 }
-module.exports = { downloadCandidate, downloadImagePreview, validateQuery, validatePublicImageUrl };
+module.exports = { downloadCandidate, downloadImagePreview,downloadCropSource, validateQuery, validatePublicImageUrl };

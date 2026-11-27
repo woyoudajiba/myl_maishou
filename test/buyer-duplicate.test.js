@@ -5,7 +5,7 @@ const {erpProductImages,parseErpProductPage,rankProductCodeMatch,selectDuplicate
 test('拆解区域-类目-供应商缩写-货号编码，QZ对应泉州/石狮',()=>{
   assert.deepEqual(parseProductCode('GZ-休闲裤-1HYFS-K2028JR'),{raw:'GZ-休闲裤-1HYFS-K2028JR',regionCode:'GZ',region:'广州',category:'休闲裤',supplierAbbr:'1HYFS',articleNo:'K2028JR'});
   assert.deepEqual(parseProductCode('QZ-休闲裤-ABC-货号套装'),{raw:'QZ-休闲裤-ABC-货号套装',regionCode:'QZ',region:'泉州 / 石狮',category:'休闲裤',supplierAbbr:'ABC',articleNo:'货号套装'});
-  assert.deepEqual(['CS','JX'].map(code=>parseProductCode(`${code}-休闲裤-SUP-2028`).region),['常熟','嘉兴']);
+  assert.deepEqual(['CS','HZ','JX'].map(code=>parseProductCode(`${code}-休闲裤-SUP-2028`).region),['常熟','杭州','嘉兴']);
   assert.equal(parseProductCode('ZZ-休闲裤-SUP-2028'),null);assert.equal(inferSupplierRegion('江苏常熟发货').regionCode,'CS');
   assert.deepEqual(buildSupplierCodeContext({origin:{externalCode:'GZ-休闲裤-1HYFS-K2028JR'},facts:{articleNo:'K2028JR'},supplier:{supplierAb:'OTHER'}}),{productCode:'GZ-休闲裤-1HYFS-K2028JR',regionCode:'GZ',region:'广州',category:'休闲裤',supplierAbbr:'1HYFS',articleNo:'K2028JR'});
 });

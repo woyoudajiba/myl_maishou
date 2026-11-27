@@ -1,4 +1,4 @@
-if (typeof importScripts === 'function') importScripts('taobao-sales.js', 'vision-protocol.js', 'vision-background.js', 'platform-login.js', 'taobao-search.js','buyer-page.js');
+if (typeof importScripts === 'function') importScripts('taobao-sales.js', 'vision-protocol.js', 'vision-background.js', 'platform-login.js', 'taobao-search.js','buyer-page.js','buyer-browser-inspect.js');
 
 async function openWorkbench() {
   const url = chrome.runtime.getURL('workbench.html');
@@ -19,20 +19,43 @@ const localEndpoint = value => {
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const platformLoginAttempts = new Map();
 const loginHosts = { wsy: ['www.wsy.com','wsy.com','cs.wsy.com'], zwd: ['stu.17zwd.com','www.17zwd.com'], qcc: ['www.17qcc.com'], e3hui: ['www.e3hui.com','www.e3hui.cn'] };
-async function ensurePlatformSession(tabId, platform) {
+const collectionDomains = { taobao: ['taobao.com','tmall.com'], douyin: ['douyin.com','jinritemai.com'], wsy: ['wsy.com'], zwd: ['17zwd.com'], qcc: ['17qcc.com'], e3hui: ['e3hui.com','e3hui.cn'] };
+const securePage = url => url.protocol === 'https:' && !url.username && !url.password && !url.port;
+const isCollectionPage = (url, platform) => securePage(url) && Object.hasOwn(collectionDomains, platform)
+  && collectionDomains[platform].some(domain => url.hostname === domain || url.hostname.endsWith('.' + domain));
+const tabHasLoaded = tab => tab.status === 'complete' && !tab.pendingUrl && tab.url && tab.url !== 'about:blank';
+
+async function waitForLoadedTab(tabId, attempts, interval, timeoutMessage) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) throw new Error('浏览器页面已关闭，请重试');
+    if (tabHasLoaded(tab)) return tab;
+    if (attempt + 1 < attempts) await sleep(interval);
+  }
+  throw new Error(timeoutMessage);
+}
+
+function collectionPageUrl(value, platform) {
+  let url;
+  try { url = new URL(value); } catch { throw new Error('商品页面地址无效，请检查插件打开的页面'); }
+  if (!isCollectionPage(url, platform)) {
+    const host = url.hostname ? `（${url.hostname}）` : '';
+    throw new Error(`商品页面跳转到其他站点或不支持的地址${host}，请检查插件打开的页面`);
+  }
+  return url;
+}
+
+async function ensurePlatformSession(tabId, platform, collectionPage) {
   if (!Object.hasOwn(loginHosts, platform) || !Number.isInteger(tabId)) throw new Error('平台登录目标无效');
   const saved = await chrome.storage.local.get(['productComparisonDesktop', 'productComparisonDesktopEnabled']);
   // Keep the existing browser-session workflow unchanged unless the user explicitly enabled desktop-managed accounts.
   if (saved.productComparisonDesktopEnabled === false || !saved.productComparisonDesktop) return { state: 'not_required' };
-  for (let i = 0; i < 60; i++) {
-    const info = await chrome.tabs.get(tabId);
-    if (info.status === 'complete') break;
-    if (i === 59) throw new Error('平台页面尚未就绪，请稍后重试');
-    await sleep(200);
+  let url = collectionPage;
+  if (!url) {
+    const tab = await waitForLoadedTab(tabId, 60, 200, '平台页面尚未就绪，请稍后重试');
+    try { url = new URL(tab.url); } catch { throw new Error('平台页面地址无效'); }
   }
-  const info = await chrome.tabs.get(tabId);
-  let url; try { url = new URL(info.url); } catch { throw new Error('平台页面地址无效'); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.port || !loginHosts[platform].includes(url.hostname)) throw new Error('平台跳转到未验证的登录地址，请手动登录后重试');
+  if (!securePage(url) || !loginHosts[platform].includes(url.hostname)) throw new Error('平台跳转到未验证的登录地址，请手动登录后重试');
   const probe = async credential => (await chrome.scripting.executeScript({ target: { tabId }, func: FindPlatformLogin.platformLoginForm, args: [{ platform, ...(credential ? { credential } : {}) }] }))[0]?.result;
   const form = await probe();
   if (form?.state === 'not_required') return { state: 'not_required' };
@@ -48,7 +71,10 @@ async function ensurePlatformSession(tabId, platform) {
   await sleep(1000);
   for (let i = 0; i < 40; i++) {
     const state = await chrome.tabs.get(tabId);
-    if (state.status === 'complete') {
+    if (tabHasLoaded(state)) {
+      if (collectionPage && !loginHosts[platform].includes(collectionPageUrl(state.url, platform).hostname)) {
+        return { state: 'signed_in' };
+      }
       const next = await probe();
       if (next?.state === 'not_required') return { state: 'signed_in' };
       if (next?.state === 'manual') throw new Error(next.reason);
@@ -56,6 +82,19 @@ async function ensurePlatformSession(tabId, platform) {
     await sleep(250);
   }
   throw new Error('登录尚未完成，请检查账号、验证码或平台提示后重试');
+}
+async function prepareCollectionTab(tabId, platform, requestedUrl) {
+  const timeout = 'platform_timeout：商品页面加载超时，请检查插件打开的页面';
+  const tab = await waitForLoadedTab(tabId, 120, 250, timeout);
+  const page = collectionPageUrl(tab.url, platform);
+  // Regional product hosts use the existing browser session.
+  if (!loginHosts[platform]?.includes(page.hostname)) return;
+
+  const login = await ensurePlatformSession(tabId, platform, page);
+  if (login.state !== 'signed_in') return;
+  await chrome.tabs.update(tabId, { url: requestedUrl.href });
+  const current = await waitForLoadedTab(tabId, 120, 250, timeout);
+  collectionPageUrl(current.url, platform);
 }
 let desktopCommandPoll = false;
 async function desktopFetch(pair, pathname, options = {}) {
@@ -83,23 +122,10 @@ async function workbenchTab() {
   throw new Error('扩展工作台启动超时');
 }
 async function collectProductDetails(pair, command) {
-  const domains = { wsy: ['wsy.com'], zwd: ['17zwd.com'], qcc: ['17qcc.com'], e3hui: ['e3hui.com', 'e3hui.cn'] }[command.platform] || [];
   const url = new URL(command.detailUrl);
-  if (url.protocol !== 'https:' || !domains.some(domain => url.hostname === domain || url.hostname.endsWith('.' + domain))) throw new Error('候选详情页不属于预期供应商平台');
+  if (!Object.hasOwn(loginHosts, command.platform) || !isCollectionPage(url, command.platform)) throw new Error('候选详情页不属于预期供应商平台');
   const tab = await chrome.tabs.create({ url: url.href, active: true });
-  let loaded = false;
-  for (let i = 0; i < 150; i++) {
-    const current = await chrome.tabs.get(tab.id).catch(() => null);
-    if (!current) throw new Error('商品详情页已关闭');
-    if (current.status === 'complete') { loaded = true; break; }
-    await sleep(200);
-  }
-  if (!loaded) throw new Error('商品详情页加载超时，页面仍保持打开');
-  const login = await ensurePlatformSession(tab.id, command.platform);
-  if (login.state === 'signed_in') {
-    await chrome.tabs.update(tab.id, { url: url.href });
-    for (let i = 0; i < 100; i++) { if ((await chrome.tabs.get(tab.id)).status === 'complete') break; await sleep(200); }
-  }
+  await prepareCollectionTab(tab.id, command.platform, url);
   await sleep(1800);
   let scraped,lastError;
   for(let attempt=0;attempt<=3;attempt++){
@@ -116,7 +142,7 @@ async function collectProductDetails(pair, command) {
   }
   if(lastError&&!scraped)throw lastError;
   if (!scraped) throw new Error('商品详情页面没有返回资料');
-  if (!domains.some(domain => { try { const host = new URL(scraped.url).hostname; return host === domain || host.endsWith('.' + domain); } catch { return false; } })) throw new Error('商品详情跳转到其他站点，已停止采集');
+  collectionPageUrl(scraped.url, command.platform);
   if (/验证码|安全验证|请输入验证码|请先登录|账号登录/.test(scraped.visibleText.slice(0, 1200))) throw new Error('平台要求登录或验证，已打开商品页；完成平台验证后请重新采集');
   if (!scraped.title || !scraped.images.length) throw new Error('商品详情页未返回商品标题或图片，请确认登录状态和页面内容后重试');
   return desktopFetch(pair, `/v1/browser-commands/${command.id}/ack`, { method: 'POST', body: JSON.stringify({ status: 'accepted', result: scraped }) });
@@ -180,14 +206,12 @@ async function deliverTaobaoVerification(pair,command){
   await desktopFetch(pair,`/v1/browser-commands/${command.id}/ack`,{method:'POST',body:JSON.stringify({status:'accepted',recovery})});
 }
 async function collectBuyerSource(pair,command){
-  const config={taobao:['taobao.com','tmall.com'],douyin:['douyin.com','jinritemai.com'],wsy:['wsy.com'],zwd:['17zwd.com'],qcc:['17qcc.com'],e3hui:['e3hui.com','e3hui.cn']};
-  const url=new URL(command.detailUrl);if(url.protocol!=='https:'||url.username||url.password||!config[command.platform]?.some(domain=>url.hostname===domain||url.hostname.endsWith('.'+domain)))throw new Error('买手商品来源地址无效');
+  const url=new URL(command.detailUrl);if(!isCollectionPage(url,command.platform))throw new Error('买手商品来源地址无效');
   const pageRole=command.slot==='source'?'source':'supplier';let lastError;
   for(let attempt=0;attempt<=3;attempt++){
     const tab=await chrome.tabs.create({url:url.href,active:false});let success=false,retryThisAttempt=false;
     try{
-      for(let i=0;i<120;i++){const current=await chrome.tabs.get(tab.id);if(current.status==='complete')break;if(i===119)throw new Error('platform_timeout：商品页面加载超时');await sleep(250);}
-      if(Object.hasOwn(loginHosts,command.platform)){const login=await ensurePlatformSession(tab.id,command.platform);if(login.state==='signed_in'){await chrome.tabs.update(tab.id,{url:url.href});for(let i=0;i<100;i++){if((await chrome.tabs.get(tab.id)).status==='complete')break;await sleep(200);}}}
+      await prepareCollectionTab(tab.id,command.platform,url);
       let result;
       if(pageRole==='source'){
         result=await FindBuyerPage.waitForBuyerPage({read:async()=>(await chrome.scripting.executeScript({target:{tabId:tab.id},func:FindBuyerPage.scrapeBuyerPage,args:[{platform:command.platform,pageRole}]}))[0]?.result,sleep,pageRole});
@@ -229,10 +253,14 @@ async function pollDesktopCommands() {
     if (saved.productComparisonDesktopEnabled === false || !pair?.endpoint || !pair?.token) return;
     for (let count = 0; count < 3; count++) {
       let command;
-      try { command = (await desktopFetch(pair, '/v1/browser-commands/next')).command; } catch { return; }
+      try { command = (await desktopFetch(pair, '/v1/browser-commands/next?inspection=1')).command; } catch { return; }
       if (!command) return;
       try {
-        if(command.kind==='taobao-verification')await deliverTaobaoVerification(pair,command);
+        if(command.kind==='buyer-inspect'){
+          const result = await FindBuyerBrowserInspect.run(command);
+          await desktopFetch(pair, `/v1/browser-commands/${command.id}/ack`, {method:'POST',body:JSON.stringify({status:'accepted',result})});
+        }
+        else if(command.kind==='taobao-verification')await deliverTaobaoVerification(pair,command);
         else if(command.kind==='buyer-source')await collectBuyerSource(pair,command);
         else if(command.kind==='buyer-supplier-search')await searchBuyerSuppliers(pair,command);
         else if(command.kind==='taobao-image-search') await deliverTaobaoImageSearch(pair,command);

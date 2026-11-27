@@ -80,13 +80,13 @@ test('实际 Electron：高清图片证据、504 自动恢复，不重复发送�
     assert.deepEqual(await sharp(Buffer.from(savedImage.split(',')[1],'base64')).metadata().then(({width,height})=>[width,height]),[800,1000]);
     await page.locator('#refresh').click();
     const job=page.locator(`article[data-job="${id}"]`);
-    await job.locator('.job-results summary').click();
+    await job.locator('.job-results > summary').click();
     await job.locator('.view-image').first().click();
     await page.waitForFunction(()=>document.querySelector('#imageDialog img')?.naturalWidth===800);
     assert.equal(await page.locator('#imageDialog img').getAttribute('src'),savedImage);
     await fs.mkdir(path.join(root,'output/playwright'),{recursive:true});
     await page.screenshot({path:path.join(root,'output/playwright/desktop-hd-auto-recovered.png')});
-    await page.locator('#imageDialog button').click();
+    await page.locator('#imageDialog .image-viewer-close').click();
     await job.locator('.review-item').first().click();
     await page.waitForFunction(()=>document.querySelector('#reviewDialog .review-candidate')?.naturalWidth===800);
     assert.equal(await page.locator('#reviewDialog .review-candidate').getAttribute('src'),savedImage);

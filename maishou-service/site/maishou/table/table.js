@@ -7,6 +7,10 @@ const steps={source:'读取商品图片',supplier_search:'搜索供应商',suppl
 let user=null,table=null,rows=[],offset=0,nextOffset=null,editing=null,busy=false,loadSequence=0,historyEntries=[];
 $('extraFields').innerHTML=extras.map(([name,label])=>`<label>${label}<input name="${name}" maxlength="200"></label>`).join('');
 function message(text,error=false){$('message').textContent=text;$('message').classList.toggle('error',error);}
+function thumbnailMarkup(row){
+  const image=typeof row.thumbnail==='string'&&row.thumbnail.length<=43716&&/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(row.thumbnail);
+  return image?`<img src="${esc(row.thumbnail)}" alt="${esc(row.title||'商品缩略图')}" loading="lazy" decoding="async">`:'<span class="muted">—</span>';
+}
 function signedOut(){user=null;loadSequence++;sessionStorage.removeItem(key);$('loginView').hidden=false;$('tableView').hidden=true;$('logout').hidden=true;$('identity').textContent='';$('rows').replaceChildren();$('historyRows').replaceChildren();$('historyDetail').textContent='';$('rowForm').reset();editing=null;historyEntries=[];rows=[];table=null;for(const id of ['rowDialog','historyDialog','bulkDialog'])$(id).close();}
 async function api(url,options={}){
   const response=await fetch(url,{...options,cache:'no-store',redirect:'error',headers:{Accept:'application/json',...(sessionStorage.getItem(key)?{Authorization:'Bearer '+sessionStorage.getItem(key)}:{}),...(options.body?{'Content-Type':'application/json'}:{})},signal:AbortSignal.timeout(20000)});
@@ -18,16 +22,16 @@ async function api(url,options={}){
 const route=suffix=>base+'/api/tables/'+encodeURIComponent(table.id)+suffix;
 async function action(button,fn){if(busy)return;busy=true;button.disabled=true;try{await fn();}catch(error){if($('rowDialog').open)$('rowError').textContent=error.message;else if($('bulkDialog').open)$('bulkError').textContent=error.message;else if($('historyDialog').open)$('historyMessage').textContent=error.message;else message(error.message,true);}finally{busy=false;button.disabled=button.id==='prev'?offset===0:button.id==='next'?nextOffset===null:false;}}
 async function load(){
-  if(!table){$('rows').innerHTML='<tr><td colspan="8">暂无共享选品表，请管理员创建。</td></tr>';return;}
+  if(!table){$('rows').innerHTML='<tr><td colspan="9">暂无共享选品表，请管理员创建。</td></tr>';return;}
   const sequence=++loadSequence,tableId=table.id;
-  const data=await api(route('?'+new URLSearchParams({offset:String(offset),limit:'50',search:$('search').value.trim()})));
+  const data=await api(route('?'+new URLSearchParams({offset:String(offset),limit:'50',thumbnails:'1',search:$('search').value.trim()})));
   if(sequence!==loadSequence||table?.id!==tableId)return;
   table=data.table;rows=data.rows||[];nextOffset=data.nextOffset??null;
   $('rows').innerHTML=rows.map(row=>{
     let href='';try{const url=new URL(row.sourceUrl);if(url.protocol==='https:'&&!url.username&&!url.password)href=url.href;}catch{}
     const state={pending:'待确认',approved:'已确认',rejected:'已驳回'}[row.humanStatus]||'待确认';
-    return `<tr data-row="${esc(row.id)}"><td>${esc(row.position)}</td><td>${esc(row.articleNo||'—')}</td><td class="product"><strong>${esc(row.title||'未填写标题')}</strong>${href?`<small><a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(row.sourceUrl)}</a></small>`:`<small>${esc(row.sourceUrl||'尚未填写链接')}</small>`}${row.note?`<small>备注：${esc(row.note)}</small>`:''}</td><td>${esc(row.humanStatus==='approved'?row.confirmedBy||'历史未记录':'—')}</td><td><span class="pill ${row.humanStatus==='approved'?'approved':''}">${state}</span></td><td>${esc(steps[row.automationStep]||row.automationState||'等待人工确认')}${row.automationError?`<small>${esc(row.automationError)}</small>`:''}</td><td>${esc(row.erpProductNo||'—')}</td><td class="actions"><button data-action="edit" class="secondary">编辑资料</button>${!row.taskId&&row.sourceUrl?'<button data-action="approve">确认任务</button>':''}<button data-action="delete" class="secondary">删除</button></td></tr>`;
-  }).join('')||'<tr><td colspan="8" class="muted">当前没有符合条件的商品。</td></tr>';
+    return `<tr data-row="${esc(row.id)}"><td>${esc(row.position)}</td><td>${esc(row.articleNo||'—')}</td><td class="product"><strong>${esc(row.title||'未填写标题')}</strong>${href?`<small><a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(row.sourceUrl)}</a></small>`:`<small>${esc(row.sourceUrl||'尚未填写链接')}</small>`}${row.note?`<small>备注：${esc(row.note)}</small>`:''}</td><td class="product-thumbnail">${thumbnailMarkup(row)}</td><td>${esc(row.humanStatus==='approved'?row.confirmedBy||'历史未记录':'—')}</td><td><span class="pill ${row.humanStatus==='approved'?'approved':''}">${state}</span></td><td>${esc(steps[row.automationStep]||row.automationState||'等待人工确认')}${row.automationError?`<small>${esc(row.automationError)}</small>`:''}</td><td>${esc(row.erpProductNo||'—')}</td><td class="actions"><button data-action="edit" class="secondary">编辑资料</button>${!row.taskId&&row.sourceUrl?'<button data-action="approve">确认任务</button>':''}<button data-action="delete" class="secondary">删除</button></td></tr>`;
+  }).join('')||'<tr><td colspan="9" class="muted">当前没有符合条件的商品。</td></tr>';
   $('prev').disabled=offset===0;$('next').disabled=nextOffset===null;$('pageInfo').textContent=`第 ${Math.floor(offset/50)+1} 页`;$('tableStats').textContent=`商品 ${table.rowCount||0} 件 · 已保存 ${table.rowTotal||0} 行`;
 }
 async function connect(){

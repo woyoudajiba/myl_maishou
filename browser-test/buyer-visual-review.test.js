@@ -2,7 +2,7 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const {_electron}=require('playwright'),sharp=require('../desktop/node_modules/sharp');
 const root=path.resolve(__dirname,'..');
 
-test('打包买手例外：对照原图和候选图、按平台登录入口重搜、人工确认相似候选并跳识别记录',{timeout:65000},async t=>{
+test('打包买手例外：对照原图和候选图、按平台登录入口重搜、人工确认相似候选并跳比对记录',{timeout:65000},async t=>{
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'buyer-visual-review-'));let app;
   t.after(async()=>{await app?.close();await fs.rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
   const profile=path.join(dir,'profile'),bootstrap=path.join(dir,'main.cjs'),image=await sharp({create:{width:1000,height:1200,channels:3,background:'#52695c'}}).png().toBuffer();
@@ -18,7 +18,7 @@ test('打包买手例外：对照原图和候选图、按平台登录入口重�
       const target=String(url);
       if(target.startsWith('https://wsfile.cn/myladmin/api/auth/')){const user={id:'visual-review-qa',username:'visual-review-qa',displayName:'图片核对测试'};return Response.json(target.endsWith('/login')?{user,token:'fixture-session',expiresAt:new Date(Date.now()+3600000).toISOString()}:{user,ok:true});}
       if(target.endsWith('/erp-config/me'))return Response.json({ready:true,config:{baseUrl:'https://erp.fixture/api',username:'fixture-user',canSubmitDrafts:true,canConvertDrafts:true}});
-      if(target.startsWith('https://vision.fixture/')){buyerVisualCalls.models++;const body=JSON.parse(options.body),content=body.messages[1].content,ids=content.filter(part=>part.type==='text'&&part.text.startsWith('候选编号：')).map(part=>part.text.slice(5));return Response.json({model:'visual-fixture',choices:[{finish_reason:'stop',message:{content:JSON.stringify({results:ids.map((id,index)=>({id,verdict:index?'uncertain':'similar',score:index?null:83,matches:['领型相近'],differences:['口袋结构不同'],uncertainties:['袖口被遮挡']}))})}}]});}
+      if(target.startsWith('https://vision.fixture/')){buyerVisualCalls.models++;const body=JSON.parse(options.body),content=body.messages[1].content,ids=content.filter(part=>part.type==='text'&&part.text.startsWith('候选编号：')).map(part=>part.text.slice(5));return Response.json({model:'visual-fixture',choices:[{finish_reason:'stop',message:{content:JSON.stringify({results:ids.map((id,index)=>({id,verdict:index?'uncertain':'similar',score:index?null:93,matches:['领型相近'],differences:['口袋结构不同'],uncertainties:['袖口被遮挡']}))})}}]});}
       if(/^https:\/\/(?:pics\.17qcc\.com|p\d+-item\.ecombdimg\.com)\//.test(target))return new Response(Buffer.from(imageBase64,'base64'),{headers:{'content-type':'image/png'}});
       if(target.startsWith('https://erp.fixture/'))throw new Error('该验收禁止写入互拓');
       return originalFetch(url,options);
@@ -64,19 +64,32 @@ test('打包买手例外：对照原图和候选图、按平台登录入口重�
   await page.waitForFunction(()=>[...document.querySelectorAll('.buyer-compare-image')].filter(node=>node.src.startsWith('data:image/jpeg;base64,')).length===4);
   await page.locator('#buyerDetailNav [data-detail-section=candidates]').click();
   await fs.mkdir(path.join(root,'output/playwright'),{recursive:true});await page.screenshot({path:path.join(root,'output/playwright/buyer-flow-candidates-desktop.png')});
-  await page.locator('.buyer-load-gallery[data-index="0"]').click();
+  assert.equal((await page.evaluate(()=>window.desktop.snapshot())).browserCommands.filter(c=>c.slot?.startsWith('gallery:')).length,0,'未展开图集时不主动采集');
+  await page.locator('[data-supplier-evidence="0"] > summary').click();
+  assert.match(await page.locator('[data-candidate-gallery-status="0"]').textContent(),/读取|等待|图片/,'打开候选后自动读取详情图');
   for(let i=0;i<100;i++){state=await page.evaluate(()=>window.desktop.snapshot());command=state.browserCommands.find(row=>row.buyerTaskId===added.taskId&&row.kind==='buyer-source'&&row.slot.startsWith('gallery:0:')&&['queued','claimed'].includes(row.status));if(command)break;await page.waitForTimeout(50);}
   assert.ok(command,'应按需排队读取候选商品详情图集');assert.equal((await ack(command,{url:command.detailUrl,title:'供应商裤装',shopName:'同款档口',images:['https://pics.17qcc.com/supplier-main.jpg','https://pics.17qcc.com/supplier-side.jpg','https://pics.17qcc.com/supplier-back.jpg'],visibleText:'尺码和商品说明'})).status,200);
   await page.waitForFunction(()=>document.querySelectorAll('[data-candidate-gallery="0"] img').length===3);
-  const galleryThumb=page.locator('[data-candidate-gallery="0"] img').first(),galleryImage=await galleryThumb.getAttribute('src');await galleryThumb.click();await page.locator('#buyerGalleryImageDialog').waitFor({state:'visible'});assert.equal(await page.locator('#buyerGalleryImageDialog img').getAttribute('src'),galleryImage);await page.locator('#buyerGalleryImageDialog button').click();
-  await page.locator('.buyer-platform-login[data-platform=wsy]').click();assert.deepEqual(await app.evaluate(()=>buyerVisualCalls.opened),['https://www.wsy.com/']);
+  const galleryThumb=page.locator('[data-candidate-gallery="0"] img').first(),galleryImage=await galleryThumb.getAttribute('src');await galleryThumb.click();await page.locator('#buyerGalleryImageDialog').waitFor({state:'visible'});await page.waitForFunction(()=>document.querySelector('#buyerGalleryImageDialog img').naturalWidth>420);assert.notEqual(await page.locator('#buyerGalleryImageDialog img').getAttribute('src'),galleryImage,'放大时取得高清原图而非拉伸420px缩略图');await page.locator('#buyerGalleryImageDialog .image-viewer-close').click();
+  await page.locator('#buyerDetailNav [data-detail-section=platforms]').click();
+  await page.locator('#buyerDetailPlatforms .buyer-platform-login[data-platform=wsy]').click();assert.deepEqual(await app.evaluate(()=>buyerVisualCalls.opened),['https://www.wsy.com/']);
+  await page.locator('#buyerDetailNav [data-detail-section=candidates]').click();
   await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(800,700));assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);assert.equal(await page.locator('#buyerAutoDetailDialog').evaluate(node=>node.scrollWidth<=node.clientWidth),true);await fs.mkdir(path.join(root,'output/playwright'),{recursive:true});await page.screenshot({path:path.join(root,'output/playwright/buyer-visual-review-detail-800.png')});
   await page.locator('.buyer-open-comparison').click();await page.waitForFunction(()=>!document.getElementById('workPage').hidden);assert.equal(await page.locator(`#jobs article[data-job="${jobId}"]`).count(),1);assert.equal(await page.locator(`#jobs article[data-job="${jobId}"] .job-results`).getAttribute('open'),'');
-  const highestRow=page.locator(`#jobs article[data-job="${jobId}"] .result-row[data-index="0"]`);await page.waitForFunction(()=>{const row=document.querySelector('#jobs .result-row[data-index="0"]');if(!row)return false;const top=row.getBoundingClientRect().top;return top>80&&top<innerHeight-100;});assert.equal(await highestRow.evaluate(node=>node.classList.contains('buyer-job-focus')),true);
-  await page.locator(`#jobs article[data-job="${jobId}"] .review-item[data-index="1"]`).click();await page.locator('#reviewDialog').waitFor({state:'visible'});assert.equal(await page.locator('#humanScore').isDisabled(),true);assert.match(await page.locator('.buyer-review-next-step').textContent(),/资料采集/);await page.locator('.confirm-same').click();await page.waitForFunction(()=>!document.getElementById('buyerPage').hidden);
-  for(let i=0;i<100;i++){state=await page.evaluate(()=>window.desktop.snapshot());const current=state.buyerTasks?.find(item=>item.id===added.taskId);if(current?.automation?.supplierSelection?.method==='manual'&&current.automation.supplierSelection.sourceIndex===1)break;await page.waitForTimeout(100);}
+  await page.locator(`#jobs article[data-job="${jobId}"] .result-row[data-index="0"].buyer-job-focus`).waitFor({state:'attached'});
+  assert.equal(await page.locator(`#reviewProductList [data-review-product="${jobId}"]`).getAttribute('aria-current'),'location');
+  await page.locator(`#jobs article[data-job="${jobId}"] .open-buyer-record[data-index="1"]`).click();
+  await page.locator('.buyer-supplier-review[data-index="1"]').click();
+  await page.locator('#reviewDialog').waitFor({state:'visible'});
+  assert.equal(await page.locator('#humanScore').isDisabled(),true);
+  assert.match(await page.locator('.buyer-review-next-step').textContent(),/未达92分，不自动采集详情/);
+  assert.equal(await page.locator('.confirm-same').textContent(),'人工确认同款，选择这家并继续');
+  assert.equal((await page.evaluate(()=>window.desktop.snapshot())).browserCommands.some(row=>row.slot==='supplier'),false);
+  await page.locator('#reviewDialog .review-heading button').click();
+  await page.locator('#buyerAutoDetailClose').click();await page.locator('#navWork').click();await page.locator(`#jobs article[data-job="${jobId}"] .open-buyer-record[data-index="0"]`).click();await page.locator('.buyer-supplier-review[data-index="0"]').click();await page.locator('#reviewDialog').waitFor({state:'visible'});await page.locator('.confirm-same').click();
+  for(let i=0;i<100;i++){state=await page.evaluate(()=>window.desktop.snapshot());const current=state.buyerTasks?.find(item=>item.id===added.taskId);if(current?.automation?.supplierSelection?.method==='manual'&&current.automation.supplierSelection.sourceIndex===0)break;await page.waitForTimeout(100);}
   const selected=state.buyerTasks?.find(item=>item.id===added.taskId);assert.ok(selected?.automation?.supplierSelection?.method==='manual',JSON.stringify({authenticated:state.authenticated,error:state.error,notice:await page.locator('#buyerAutoMessage').textContent(),detail:(await page.locator('#buyerAutoDetailBody').textContent()).slice(0,600),task:selected?.automation},null,2));
   state=await page.evaluate(()=>window.desktop.snapshot());const task=state.buyerTasks.find(item=>item.id===added.taskId);
-  assert.equal(task.automation.step,'supplier_details');assert.equal(task.automation.supplier.detailUrl,'https://www.17zwd.com/goods/uncertain.html');assert.equal(task.automation.supplier.visualComparison.verdict,'uncertain');assert.equal(task.automation.supplierSelection.verdict,'likely_same');assert.ok(task.events.some(event=>/人工对照图片确认/.test(event.message)));assert.equal(await app.evaluate(()=>buyerVisualCalls.models),7);assert.deepEqual(errors,[]);
+  assert.equal(task.automation.step,'supplier_details');assert.equal(task.automation.supplier.detailUrl,'https://www.17qcc.com/goods/same.html');assert.equal(task.automation.supplier.visualComparison.verdict,'similar');assert.equal(task.automation.supplierSelection.verdict,'likely_same');assert.ok(task.events.some(event=>/人工对照图片确认/.test(event.message)));assert.equal(await app.evaluate(()=>buyerVisualCalls.models),7);assert.deepEqual(errors,[]);
   await page.screenshot({path:path.join(root,'output/playwright/buyer-visual-review.png')});
 });
