@@ -1,14 +1,16 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path');
 const {_electron,chromium}=require('playwright');
 const {startFetchSafeServer}=require('../test/http-fixture');
+const {launchPersistentContext}=require('./browser');
 const root=path.resolve(__dirname,'..');
 const packagedExecutable=process.env.PC_QA_EXECUTABLE;
-async function runBuyerFlow(t, useMcp = false) {
-  const expectedProductNo=(useMcp?'CS':'GZ')+'-CS-TEST-ABC123';
+async function runBuyerFlow(t, useMcp = false, crawlerFails = false) {
+  const articleNo=crawlerFails?'26611-1':'ABC123';
+  const expectedProductNo=(useMcp?'CS':'GZ')+'-CS-TEST-'+articleNo;
   const supplierSizes=useMcp?['S','M','L','XL','2XL']:['M','L'];
   const marketplaceSizes=useMcp?['S','XL','2XL']:['M','L'];
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'auto-buyer-e2e-'));let app,tableService,web,tableOrigin='',tableId;
-  t.after(async()=>{await web?.close();await app?.close();await tableService?.close();await fs.rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'auto-buyer-e2e-'));let app,tableService,web,extension,tableOrigin='',tableId;
+  t.after(async()=>{await extension?.close();await web?.close();await app?.close();await tableService?.close();await fs.rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
   if(useMcp){
     const {createOnlineTableServer}=await import('../table-server/server.mjs');
     tableService=createOnlineTableServer({port:0,dataDir:path.join(dir,'tables'),authUrl:'https://fixture.test/me',
@@ -18,17 +20,18 @@ async function runBuyerFlow(t, useMcp = false) {
     assert.equal(created.status,201);
     tableId=(await created.json()).table.id;
   }
-  const file=path.join(dir,'运营选品.csv');await fs.writeFile(file,'货号,套图链接\nABC123,https://item.taobao.com/item.htm?id=12345678');
+  const file=path.join(dir,'运营选品.csv');await fs.writeFile(file,'货号,套图链接\n'+articleNo+',https://item.taobao.com/item.htm?id=12345678');
   const bootstrap=path.join(dir,'main.cjs');
   await fs.writeFile(bootstrap,`const {app,dialog}=require('electron');app.setPath('userData',${JSON.stringify(path.join(dir,'profile'))});dialog.showOpenDialog=async()=>({canceled:false,filePaths:[${JSON.stringify(file)}]});dialog.showMessageBox=async()=>({response:1});require(${JSON.stringify(path.join(root,'desktop/main.js'))});`);
   const env={...process.env,PC_QA_LOCAL_ERP:'1'};delete env.ELECTRON_RUN_AS_NODE;app=await _electron.launch({executablePath:packagedExecutable||path.join(root,'desktop/node_modules/electron/dist/electron.exe'),args:packagedExecutable?[`--user-data-dir=${path.join(dir,'profile')}`]:[bootstrap],env});const page=await app.firstWindow();
   if(packagedExecutable)await app.evaluate(({dialog},file)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[file]});},file);
   const uiErrors=[];page.on('pageerror',error=>uiErrors.push(error.message));let browserImage;await app.context().route('https://**/*',route=>new URL(route.request().url()).hostname==='img.alicdn.com'&&browserImage?route.fulfill({status:200,contentType:'image/png',body:browserImage}):route.abort());
   const image=await page.evaluate(()=>{const canvas=document.createElement('canvas');canvas.width=900;canvas.height=1200;const ctx=canvas.getContext('2d');ctx.fillStyle='#e6ece9';ctx.fillRect(0,0,900,1200);ctx.fillStyle='#58706b';ctx.fillRect(260,100,380,1000);return canvas.toDataURL('image/png');});browserImage=Buffer.from(image.split(',')[1],'base64');
-  await app.evaluate((_,{image,tableOrigin,useMcp,expectedProductNo,supplierSizes,marketplaceSizes})=>{
+  await app.evaluate((_,{image,tableOrigin,useMcp,expectedProductNo,supplierSizes,marketplaceSizes,crawlerFails,articleNo})=>{
     process.getBuiltinModule('node:dns/promises').lookup=async()=>[{address:'93.184.216.34',family:4}];
     const collectionRealNow=Date.now.bind(Date);globalThis.autoCollectionClock=0;Date.now=()=>collectionRealNow()+autoCollectionClock;
-    globalThis.autoFixture={models:0,factCalls:0,detailReviews:0,submits:0,converts:0,duplicateLookups:0,collection:false,draftConverted:false,payload:null};
+    globalThis.autoFixture={models:0,factCalls:0,detailReviews:0,submits:0,converts:0,duplicateLookups:0,collection:false,draftConverted:false,payload:null,
+      collectionPosts:0,uploads:[],uploadRejected:false};
     const dictionaries=[['warehouse_infos','GZ','广州仓'],['pallet_infos','leisure','休闲'],['industry','mens','男装'],['season','autumn','秋季'],['technology_infos','wash','水洗'],['product_style','casual','休闲'],['ages','adult','成年'],['suit_pic_source','qita','其他平台链接'],['material_composition','cotton','棉'],['international_code','M','M'],['international_code','L','L'],['company','0','厦门']].map(([dictType,value,label])=>({dictType,value,label}));
     dictionaries.push({dictType:'warehouse_infos',label:'常熟仓',value:'CS'});
     for(const label of supplierSizes.filter(size=>size!=='M'&&size!=='L'))dictionaries.push({dictType:'international_code',label,value:label});
@@ -48,7 +51,7 @@ async function runBuyerFlow(t, useMcp = false) {
         }
         else if(instruction.includes('提取供应商事实')){
           autoFixture.factCalls++;
-          result={articleNo:'ABC123',supplierName:'测试档口',cost:39,colors:['黑色'],sizes:supplierSizes,materials:[{name:'棉',rate:100}],sizeImageIndex:0,fork:0,warehouse:'广州仓',categoryName:'衬衫',priceConflict:false,evidence:{articleNo:'货号ABC123',cost:'供货价39元',colors:'颜色黑色',sizes:'尺码'+supplierSizes.join(' '),materials:'成分100%棉'}};
+          result={articleNo,supplierName:'测试档口',cost:39,colors:['黑色'],sizes:supplierSizes,materials:[{name:'棉',rate:100}],sizeImageIndex:0,fork:0,warehouse:'广州仓',categoryName:'衬衫',priceConflict:false,evidence:{articleNo:'货号'+articleNo,cost:'供货价39元',colors:'颜色黑色',sizes:'尺码'+supplierSizes.join(' '),materials:'成分100%棉'}};
         }
         else if(content.some(part=>part.type==='text'&&part.text.includes('"supplierCandidates":'))){
           const input=JSON.parse(content.find(part=>part.type==='text'&&part.text.includes('"supplierCandidates":')).text);
@@ -70,21 +73,34 @@ async function runBuyerFlow(t, useMcp = false) {
       else if(route==='/erp/supplier-infos/getSupplier')data={'测试档口':{supplier_ab:'TEST',store_house:'GZ'}};
       else if(route==='/erp/supplier-infos/sample-list')data=[{supplier_id:'11',supplierName:'测试档口',supplierAb:'TEST'}];
       else if(route==='/erp/colors/query')data=[{colorName:'黑色',colorId:'BLACK',colorStatus:1}];
-      else if(route==='/erp/pool-product/page'){autoFixture.receiptQueries=(autoFixture.receiptQueries||0)+1;const query=JSON.parse(options.body);if(query.productNo!==expectedProductNo)throw Error('互拓编码与供应仓库不一致');data={list:autoFixture.submits?[{id:'201',articleNo:'ABC123',supplierName:'测试档口',productNo:expectedProductNo,productState:0}]:[],total:autoFixture.submits?1:0};}
-      else if(route==='/taobao/product-crawler/get')data=autoFixture.collection?{externalId:'12345678',title:'纯棉衬衫',productData:JSON.stringify({title:'纯棉衬衫',main_pic:'https://img.alicdn.com/main.jpg',collection_colors:[{name:'黑色',image:'https://img.alicdn.com/black.jpg'}],collection_sizes:marketplaceSizes})}:null;
-      else if(route==='/taobao/product-crawler/taobao_product_crawler_add'){autoFixture.collection=true;data={some_num:1,err_url:''};}
+      else if(route==='/erp/pool-product/page'){autoFixture.receiptQueries=(autoFixture.receiptQueries||0)+1;const query=JSON.parse(options.body);if(query.productNo!==expectedProductNo)throw Error('互拓编码与供应仓库不一致');data={list:autoFixture.submits?[{id:'201',articleNo,supplierName:'测试档口',productNo:expectedProductNo,productState:0}]:[],total:autoFixture.submits?1:0};}
+      else if(route==='/taobao/product-crawler/get'){
+        data=autoFixture.collection?{externalId:'12345678',title:'纯棉衬衫',productData:JSON.stringify({title:'纯棉衬衫',main_pic:'https://img.alicdn.com/main.jpg',collection_colors:[{name:'黑色',image:'https://img.alicdn.com/black.jpg'}],collection_sizes:marketplaceSizes})}:null;
+        if(crawlerFails&&data)data={externalId:'12345678',title:'信息获取失败'};
+      }
+      else if(route==='/taobao/product-crawler/taobao_product_crawler_add'){autoFixture.collection=true;autoFixture.collectionPosts++;data={some_num:1,err_url:''};}
       else if(route==='/taobao/product-crawler/get-original-images')data={mainPic:'https://img.alicdn.com/main.jpg',mainPic11:['https://img.alicdn.com/main11.jpg'],mainPic34:[],detailPic:['https://img.alicdn.com/detail.jpg']};
+      else if(route==='/infra/file/upload'&&crawlerFails){
+        const file=options.body.get('file');
+        if(options.body.get('directory')!=='pool'||file.type!=='image/jpeg'||!file.size)throw Error('图库上传请求不完整');
+        autoFixture.uploads.push(file.name);
+        if(autoFixture.uploads.length===2){
+          autoFixture.uploadRejected=true;
+          return Response.json({code:503},{status:503});
+        }
+        data='https://hutuo-erp.oss-cn-shenzhen.aliyuncs.com/pool/'+file.name;
+      }
       else if(route==='/erp/product-addition/add'){autoFixture.submits++;autoFixture.payload=JSON.parse(options.body);data=0;}
       else if(route==='/erp/product-draft/page'){const query=JSON.parse(options.body);autoFixture.draftQuery=query;data={list:autoFixture.draftConverted?[]:[{id:'101',draftVersion:2,draftState:'DRAFT',productName:'纯棉衬衫',productTypeName:'衬衫',articleNo:'ABC123',supplierName:'测试档口',talkCost:39,mainPic:'https://img.alicdn.com/main.jpg'}],total:autoFixture.draftConverted?0:21};}
       else if(route==='/erp/product-draft/get')data=autoFixture.draftConverted?{id:'101',draftVersion:2,draftState:'CONVERTED',convertedProductId:'201'}:{id:'101',draftVersion:2,draftState:'DRAFT',productName:'纯棉衬衫',productTypeName:'衬衫',articleNo:'ABC123',supplierName:'测试档口',supplierAb:'TEST',talkCost:39,material:['棉'],materialRate:['100'],colors:['黑色'],sizeCategory:['M','L'],suitPicInfo:[{mainPic:'https://img.alicdn.com/main.jpg',suitPic:'https://img.alicdn.com/suit.jpg'}]};
       else if(route==='/erp/product-draft/attributes')data={extendedAttributes:{款式:'衬衫'},sizeList:[{size:'M',height:'160',weight:'100'},{size:'L',height:'170',weight:'120'}]};
       else if(route==='/erp/product-draft/public-pic')data=[{imageUrl:'https://img.alicdn.com/detail.jpg'}];
       else if(route==='/erp/product-draft/convert'){autoFixture.converts++;autoFixture.draftConverted=true;data='201';}
-      else if(route==='/erp/pool-product/getProductInfosDetailById')data={id:'201',articleNo:'ABC123',supplierName:'测试档口',productNo:expectedProductNo,productState:0};
+      else if(route==='/erp/pool-product/getProductInfosDetailById')data={id:'201',articleNo,supplierName:'测试档口',productNo:expectedProductNo,productState:0};
       else throw new Error('未约定的互拓接口：'+route);
       return Response.json({code:0,data});
     };
-  },{image,tableOrigin,useMcp,expectedProductNo,supplierSizes,marketplaceSizes});
+  },{image,tableOrigin,useMcp,expectedProductNo,supplierSizes,marketplaceSizes,crawlerFails,articleNo});
   await page.locator('#username').fill('auto-qa');await page.locator('#password').fill('fixture-password');await page.locator('#loginButton').click({noWaitAfter:true});await page.locator('#appShell').waitFor({state:'visible'});
   await page.evaluate(async()=>{const saved=await window.desktop.saveModel({name:'验收模型',model:'fixture',endpoint:'https://vision.fixture/v1',apiKey:'fixture-key'});await window.desktop.selectModel(saved.models.find(model=>model.name==='验收模型').id);await window.desktop.saveBuyerSettings({erpBaseUrl:'https://erp.fixture/api',erpTenantId:'1',erpClientId:'fixture',erpClientSecret:'fixture-secret',erpUsername:'fixture',erpPassword:'fixture-password',target:'pending'});});
   let mcp, submitted;
@@ -129,10 +145,14 @@ async function runBuyerFlow(t, useMcp = false) {
     await app.evaluate(({BrowserWindow},size)=>BrowserWindow.getAllWindows()[0].setSize(...size),originalWindow);
     await page.locator('#openBuyerMcpDocs').click();
     assert.equal(await app.evaluate(()=>openedMcpDocs),docsDir);
+    await app.evaluate(({clipboard})=>{
+      globalThis.copiedBuyerConfig='';
+      clipboard.writeText=text=>{globalThis.copiedBuyerConfig=text;};
+    });
     await page.locator('#buyerMcpMode').selectOption('operate');
     await page.locator('#copyBuyerMcpWorkbuddy').click();
     await page.waitForFunction(()=>document.getElementById('buyerMcpMessage').textContent.includes('已复制'));
-    const config=await app.evaluate(async({clipboard})=>JSON.parse(await clipboard.readText()).mcpServers.find_product);
+    const config=JSON.parse(await app.evaluate(()=>copiedBuyerConfig)).mcpServers.find_product;
     mcp=new Client({name:'buyer-desktop-qa',version:'1.0.0'});
     t.after(()=>mcp.close());
     await mcp.connect(new StdioClientTransport({command:config.command,args:config.args,env:config.env}));
@@ -169,11 +189,94 @@ async function runBuyerFlow(t, useMcp = false) {
     await page.locator('#navBuyer').click();await page.locator('#buyerImportTable').click();await page.locator('#buyerImportDialog').waitFor({state:'visible'});assert.match(await page.locator('#buyerImportCounts').textContent(),/有效 1 行/);await page.locator('#buyerImportConfirm').click();await page.locator('#buyerImportDialog').waitFor({state:'hidden'});
   }
   await page.waitForFunction(()=>document.querySelectorAll('.buyer-auto-task').length===1);
+  let extensionWorker, extensionWorkbench, openGalleryFixture, galleryVisits=0;
   let draftSaved,collectionWaitObserved=false;
   for(let attempt=0;attempt<220;attempt++){
     const data=await page.evaluate(()=>window.desktop.snapshot()),task=data.buyerTasks[0];
-    const headers={'X-Desktop-Token':data.token,'Content-Type':'application/json','X-PC-Extension-Version':require('../manifest.json').version,'X-PC-Buyer-Protocol':'1'};
+    const headers={'X-Desktop-Token':data.token,'Content-Type':'application/json','X-PC-Extension-Version':require('../manifest.json').version,'X-PC-Buyer-Protocol':'1','X-PC-Taobao-Gallery':'1'};
     for(const command of data.browserCommands.filter(command=>command.status==='queued')){
+      if(command.slot==='taobao-gallery'){
+        assert.equal(crawlerFails,true);
+        if(!extensionWorkbench){
+          const endpoint='http://127.0.0.1:'+data.port;
+          const oldHeaders={...headers};
+          delete oldHeaders['X-PC-Taobao-Gallery'];
+          assert.equal((await(await fetch(endpoint+'/v1/browser-commands/next',{headers:oldHeaders})).json()).command,null,'旧插件不会接到图库请求');
+          await page.waitForFunction(async id=>{
+            const saved=(await window.desktop.snapshot()).buyerTasks.find(row=>row.id===id);
+            return saved.automation.state==='waiting'&&saved.automation.waitingReason.includes('等待支持淘宝补采的插件');
+          },task.id);
+          const extensionPath=process.env.PC_QA_EXTENSION||root;
+          extension=await launchPersistentContext(path.join(dir,'extension-profile'),{
+            headless:true,ignoreDefaultArgs:['--disable-extensions'],
+            args:['--disable-extensions-except='+extensionPath,'--load-extension='+extensionPath]
+          });
+          await extension.route('https://**/*',route=>{
+            if(route.request().url()===command.detailUrl){
+              galleryVisits++;
+              const lazyDetail=galleryVisits>1?`<script>
+                const detail=document.querySelector('#lazy-detail');
+                new IntersectionObserver(([entry],observer)=>{
+                  if(!entry.isIntersecting)return;
+                  observer.disconnect();
+                   setTimeout(()=>{
+                     detail.dataset.src='https://img.alicdn.com/detail9.jpg';
+                     const last=document.createElement('img');
+                     last.width=600;last.height=800;last.dataset.original='https://img.alicdn.com/detail10.jpg';
+                     document.querySelector('#description').append(last);
+                   },350);
+                }).observe(detail);
+              </script>`:'';
+              return route.fulfill({contentType:'text/html; charset=utf-8',body:`
+                <meta property="og:image" content="https://img.alicdn.com/main.jpg">
+                <h1>纯棉衬衫</h1>
+                <div class="picGallery"><img width="600" height="800" data-original="https://img.alicdn.com/main.jpg" alt="商品主图"></div>
+                <section data-prop-name="颜色分类"><button data-value-name="黑色"><img width="60" height="60" src="https://img.alicdn.com/black.jpg" alt="黑色"></button></section>
+                <section data-prop-name="尺码"><button data-value-name="M">M</button><button data-value-name="L">L</button></section>
+                <div style="height:950px"></div>
+                <section id="description">
+                  <img width="600" height="800" data-src="https://img.alicdn.com/detail1.jpg" alt="第一张详情图">
+                  <img id="lazy-detail" width="600" height="800" src="https://img.alicdn.com/placeholder.gif" alt="第二张详情图">
+                   ${Array.from({length:7},(_,index)=>'<img width="600" height="800" data-src="https://img.alicdn.com/detail'+(index+2)+'.jpg" alt="详情图">').join('')}
+                  <div class="recommend"><img width="600" height="800" src="https://img.alicdn.com/unrelated.jpg" alt="推荐商品"></div>
+                </section>${lazyDetail}`});
+            }
+            return new URL(route.request().url()).hostname==='img.alicdn.com'
+              ?route.fulfill({contentType:'image/png',body:browserImage}):route.abort();
+          });
+          extensionWorker=extension.serviceWorkers()[0]||await extension.waitForEvent('serviceworker',{timeout:10000});
+          // Attach request interception before the tab's first navigation. The
+          // worker still opens, inspects and acknowledges the real fixture tab.
+          await extensionWorker.evaluate(url=>{
+            const createTab=chrome.tabs.create.bind(chrome.tabs);
+            let attempts=0;
+            Object.defineProperty(chrome.tabs,'create',{configurable:true,value:async options=>{
+              if(options.url!==url)return createTab(options);
+              if(++attempts===1)throw new Error('Tabs cannot be edited right now (user may be dragging a tab).');
+              const id=globalThis.galleryFixtureTab;
+              if(!Number.isInteger(id))throw new Error('图库测试页还未打开');
+              globalThis.galleryFixtureTab=null;
+              return chrome.tabs.get(id);
+            }});
+          },command.detailUrl);
+          openGalleryFixture=async()=>{
+            const previous=await extensionWorker.evaluate(async url=>(await chrome.tabs.query({})).filter(tab=>tab.url===url).map(tab=>tab.id),command.detailUrl);
+            const fixturePage=await extension.newPage();
+            await fixturePage.goto(command.detailUrl);
+            await extensionWorker.evaluate(async({url,previous})=>{
+              const tab=(await chrome.tabs.query({})).find(tab=>tab.url===url&&!previous.includes(tab.id));
+              if(!tab)throw new Error('预先打开的图库测试页不存在');
+              globalThis.galleryFixtureTab=tab.id;
+            },{url:command.detailUrl,previous});
+          };
+          await openGalleryFixture();
+          await extensionWorker.evaluate(pair=>chrome.storage.local.set({productComparisonDesktop:pair,productComparisonDesktopEnabled:true}),{endpoint,token:data.token});
+          extensionWorkbench=await extension.newPage();
+          await extensionWorkbench.goto(extensionWorker.url().replace('background.js','workbench.html'));
+        }
+        await extensionWorkbench.evaluate(()=>{void chrome.runtime.sendMessage({type:'PROCESS_DESKTOP_BROWSER_WORKFLOW'}).catch(()=>{});});
+        continue;
+      }
       let result;
       if(command.kind==='buyer-source'&&command.slot==='supplier'){
         await page.waitForFunction(({taskId,detailUrl})=>{
@@ -181,14 +284,34 @@ async function runBuyerFlow(t, useMcp = false) {
           return card?.querySelector('.buyer-source-url')?.textContent==='供应商商品链接：'+detailUrl;
         },{taskId:task.id,detailUrl:command.detailUrl},{timeout:5000});
       }
-      if(command.kind==='buyer-source')result={url:command.detailUrl,title:'纯棉衬衫',sku:'ABC123',shopName:'测试档口',colors:['黑色'],colorOptions:command.platform==='taobao'?[]:[{name:'黑色',image:'https://pics.17qcc.com/detail.jpg'}],images:command.platform==='taobao'?['https://img.alicdn.com/main.jpg']:['https://pics.17qcc.com/size.jpg','https://pics.17qcc.com/detail.jpg'],visibleText:'货号ABC123，供货价39元，颜色黑色，尺码'+supplierSizes.join(' ')+'，成分100%棉',salesText:'总销量300+'};
+        if(command.kind==='buyer-source')result={url:command.detailUrl,title:'纯棉衬衫',sku:articleNo,shopName:'测试档口',colors:['黑色'],colorOptions:command.platform==='taobao'?[]:[{name:'黑色',image:'https://pics.17qcc.com/detail.jpg'}],images:command.platform==='taobao'?['https://img.alicdn.com/main.jpg']:['https://pics.17qcc.com/size.jpg','https://pics.17qcc.com/detail.jpg'],visibleText:'货号'+articleNo+'，供货价39元，颜色黑色，尺码'+supplierSizes.join(' ')+'，成分100%棉',salesText:'总销量300+'};
       else if(command.kind==='buyer-supplier-search')result={items:[{id:'supplier1',platform:'qcc',title:'纯棉衬衫',shopName:'测试档口',detailUrl:'https://www.17qcc.com/goods/123.html',imageUrl:'https://pics.17qcc.com/item.jpg',price:39,...(useMcp?{address:'浙江省杭州市'}:{})}],records:['wsy','zwd','qcc','e3hui'].map(key=>({key,phase:'complete',items:[],total:1}))};
-      if(useMcp&&command.slot==='supplier')result.address='江苏常熟';
+        if(useMcp&&command.slot==='supplier')result.address='江苏常熟';
       if(result){const response=await fetch(`http://127.0.0.1:${data.port}/v1/browser-commands/${command.id}/ack`,{method:'POST',headers,body:JSON.stringify({status:'accepted',result})});assert.equal(response.status,200,await response.text());}
     }
     if(task?.automation?.step==='collection_wait'&&!collectionWaitObserved){collectionWaitObserved=true;await app.evaluate(()=>{autoCollectionClock+=31000;});}
     if(task?.automation?.state==='attention'){
-      if(useMcp&&task.automation.tags.includes('待确认杭州发货')){
+      if(crawlerFails&&task.automation.collectionPolling?.state==='browser_failed'){
+        assert.equal(galleryVisits,1,task.automation.error);
+        assert.match(task.automation.error,/图库尚未读取完整.*完整详情图/);
+        assert.equal(await app.evaluate(()=>autoFixture.uploads.length),0,'图库缺图时不会开始上传');
+        await openGalleryFixture();
+        await page.locator('.buyer-auto-task .buyer-auto-detail').click();
+        const details=page.locator('#buyerAutoDetailDialog');
+        await details.getByRole('button',{name:'继续从淘宝补采',exact:true}).click();
+        await page.waitForFunction(async id=>{
+          const saved=(await window.desktop.snapshot()).buyerTasks.find(row=>row.id===id);
+          return saved.automation.collectionPolling.state!=='browser_failed';
+        },task.id);
+        await details.locator('#buyerAutoDetailClose').click();
+      }else if(crawlerFails&&task.automation.tags.includes('淘宝图库上传待继续')){
+        assert.equal(await app.evaluate(()=>autoFixture.submits),0,'图片尚未传齐时不会新增产品');
+        await page.locator('.buyer-auto-task .buyer-auto-detail').click();
+        const details=page.locator('#buyerAutoDetailDialog');
+        const retry=details.getByRole('button',{name:'重试上传淘宝图片',exact:true});
+        await retry.click();
+        await details.locator('#buyerAutoDetailClose').click();
+      }else if(useMcp&&task.automation.tags.includes('待确认杭州发货')){
         const candidates=await call('buyer_candidates',{taskId:submitted.taskId,kind:'supplier'});
         const candidate=candidates.items[0];
         assert.equal(candidate.restriction.hangzhou,'pending');
@@ -275,7 +398,26 @@ async function runBuyerFlow(t, useMcp = false) {
     await new Promise(resolve=>setTimeout(resolve,150));
   }
   assert.equal(collectionWaitObserved,true,'采集提交后进入独立等待步骤');assert.ok(draftSaved,'完整资料应直接保存待审核');const savedTask=draftSaved.buyerTasks[0];assert.equal(savedTask.automation.state,'completed');assert.equal(savedTask.automation.enabled,false);assert.equal(savedTask.automation.result.productNo,expectedProductNo);assert.equal(savedTask.automation.result.productState,0);assert.equal(savedTask.automation.draftId,'');assert.equal(savedTask.automation.erpDuplicatePolicy,'manual_after_pending');assert.equal(savedTask.origin.rowNumber,useMcp?1:2);
-  const fixture=await app.evaluate(()=>autoFixture);assert.equal(fixture.submits,1);assert.equal(fixture.converts,0);assert.equal(fixture.factCalls,1);assert.equal(fixture.detailReviews,1);assert.equal(fixture.payload.storeHouse,useMcp?'CS':'GZ');assert.deepEqual(fixture.payload.colors,['黑色']);assert.deepEqual(fixture.payload.colorNo,['BLACK']);assert.deepEqual(fixture.payload.colorPic,['https://img.alicdn.com/black.jpg']);assert.deepEqual(fixture.payload.sizeCategory,supplierSizes);assert.deepEqual(fixture.payload.sizeList.map(row=>row.size),supplierSizes);assert.equal(fixture.payload.talkCost,39);assert.equal(fixture.payload.company,'厦门');assert.equal(Object.hasOwn(fixture.payload,'productState'),false);assert.deepEqual(fixture.payload.standardScore,[['0'],['0']]);assert.equal(fixture.payload.suitPicInfo[0].mainPicSource,'其他平台链接');assert.equal(fixture.payload.extendedAttributes.品牌,undefined);assert.equal(fixture.receiptQueries,1);assert.equal(await page.locator('#navDrafts').isVisible(),false);assert.deepEqual(uiErrors,[]);
+  const fixture=await app.evaluate(()=>autoFixture);assert.equal(fixture.submits,1);assert.equal(fixture.converts,0);assert.equal(fixture.factCalls,1);assert.equal(fixture.detailReviews,1);assert.equal(fixture.payload.storeHouse,useMcp?'CS':'GZ');assert.deepEqual(fixture.payload.colors,['黑色']);assert.deepEqual(fixture.payload.colorNo,['BLACK']);assert.deepEqual(fixture.payload.sizeCategory,supplierSizes);assert.deepEqual(fixture.payload.sizeList.map(row=>row.size),supplierSizes);assert.equal(fixture.payload.talkCost,39);assert.equal(fixture.payload.company,'厦门');assert.equal(Object.hasOwn(fixture.payload,'productState'),false);assert.deepEqual(fixture.payload.standardScore,[['0'],['0']]);assert.equal(fixture.payload.suitPicInfo[0].mainPicSource,'其他平台链接');assert.equal(fixture.payload.extendedAttributes.品牌,undefined);assert.equal(fixture.receiptQueries,1);assert.equal(await page.locator('#navDrafts').isVisible(),false);assert.deepEqual(uiErrors,[]);
+  if(crawlerFails){
+    assert.equal(galleryVisits,2,'真实插件先读取一次缺图页面，再读取修复后的同一商品');
+    assert.equal(savedTask.automation.collectionPolling.source,'taobao_browser');
+    assert.equal(fixture.collectionPosts,1);
+    assert.equal(fixture.uploadRejected,true);
+    assert.equal(fixture.uploads.length,13);
+    assert.equal(fixture.uploads[1],fixture.uploads[2],'只重试失败的图片');
+    const uploaded=name=>'https://hutuo-erp.oss-cn-shenzhen.aliyuncs.com/pool/'+name;
+    assert.equal(fixture.payload.articleNo,articleNo);
+    assert.equal(fixture.payload.complete_state,0);
+    assert.equal(fixture.payload.stockCount,0);
+    assert.equal(fixture.payload.publicPicInfo.detailPic.split(',').length,10,'完整资料模式要求并已上传10张详情图片');
+    assert.equal(fixture.payload.suitPicInfo[0].mainPic,uploaded(fixture.uploads[0]));
+    assert.deepEqual(fixture.payload.colorPic,[uploaded(fixture.uploads[2])]);
+    assert.equal(fixture.payload.publicPicInfo.mainPic34,uploaded(fixture.uploads[0]));
+    assert.equal(fixture.payload.publicPicInfo.detailPic,fixture.uploads.slice(3).map(uploaded).join(','));
+    return;
+  }
+  assert.deepEqual(fixture.payload.colorPic,['https://img.alicdn.com/black.jpg']);
   if(useMcp){
     const done=await call('buyer_get_task',{taskId:submitted.taskId});
     assert.deepEqual(done.receipt,{productId:'201',productNo:expectedProductNo,state:'pending_approval'});
@@ -340,3 +482,4 @@ async function runBuyerFlow(t, useMcp = false) {
 
 test('自动买手真实Electron全链路：跳过草稿直接保存待审核并回填商品编码',{timeout:65000},t=>runBuyerFlow(t));
 test('买手 MCP 提交后共享链接与缩略图，确认杭州款并取得原互拓回执',{timeout:85000},t=>runBuyerFlow(t,true));
+test('互拓爬虫失败后由真实插件补采，缺图与上传失败均可恢复且只新增一次',{timeout:85000},t=>runBuyerFlow(t,false,true));

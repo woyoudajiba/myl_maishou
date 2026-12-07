@@ -36,7 +36,7 @@ if (proof.version !== version || proof.updateVersion !== canonical || proof.inst
   || proof.extensionSha256 !== sha(archive) || proof.metadataSha256 !== sha(path.join(release, 'latest.yml'))
   || proof.startup?.version !== canonical || proof.startup?.packaged !== true || proof.startup?.loginVisible !== true
   || proof.startup?.modelRetryLoaded !== true || proof.startup?.buyerProvidersLoaded !== true || proof.startup?.buyerMappingLoaded !== true || proof.startup?.buyerDraftViewLoaded !== true
-  || proof.startup?.colorIntersectionLoaded !== true || proof.startup?.supplierDetailReviewLoaded !== true
+  || proof.startup?.colorIntersectionLoaded !== true || proof.startup?.supplierDetailReviewLoaded !== true || proof.startup?.taobaoGalleryFallbackLoaded !== true
   || proof.startup?.modelFallbackLoaded !== true || proof.startup?.schemaCompatibilityLoaded !== true
   || proof.startup?.buyerReviewLoaded !== true || proof.startup?.imageViewerLoaded !== true
   || proof.startup?.candidatePolicyLoaded !== true || proof.startup?.candidateSettingsUiLoaded !== true || proof.startup?.supplierChangeLoaded !== true

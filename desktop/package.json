@@ -1,6 +1,6 @@
 {
   "name": "product-comparison-desktop",
-  "version": "26.11.25",
+  "version": "26.12.7",
   "private": true,
   "main": "main.js",
   "scripts": {
@@ -27,7 +27,7 @@
     "artifactName": "ProductComparison-${version}-${arch}.${ext}",
     "electronVersion": "45.0.0",
     "electronDist": "node_modules/electron/dist",
-    "buildVersion": "26.11.25.5",
+    "buildVersion": "26.12.7.1",
     "directories": {
       "app": ".build-app",
       "output": "release"
@@ -78,8 +78,8 @@
     ],
     "detectUpdateChannel": false,
     "releaseInfo": {
-      "releaseName": "26.11.25-v5",
-      "releaseNotes": "互拓待办和买手 MCP 支持核对并补填原淘宝商品的尺码，保存前会提示缺少交集等待办。尺码通常取双方交集，淘宝在共同尺码之间断码时，会补入档口实际可供且有互拓字典对应的尺码，并标明本次补入的尺码。"
+      "releaseName": "26.12.07-v1",
+      "releaseNotes": "淘宝颜色图读取失败时，可从原商品链接经配对浏览器补读SKU图片。系统核验原商品ID、颜色SKU及图库完整度后，将图片并入同一任务并保留原有采集图、人工配对和提交回执；补读不另建任务或重复提交。"
     }
   }
 }

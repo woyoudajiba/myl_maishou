@@ -38,6 +38,9 @@ async function checkPackagedStartup(executable, outputDir) {
       const path = process.getBuiltinModule('node:path');
       const root = app.getAppPath();
       const requireApp = process.getBuiltinModule('node:module').createRequire(path.join(root, 'package.json'));
+      const buyerProviders = requireApp('./desktop/buyer-providers.js').createBuyerProviders({
+        bridge: { enqueueBuyerBrowser() {} }
+      });
       return {
         packaged: app.isPackaged, version: app.getVersion(), executable: process.execPath, appPath: root,
         modelRetryLoaded: typeof requireApp('./desktop/model-retry.js').retryModelJson === 'function',
@@ -55,7 +58,8 @@ async function checkPackagedStartup(executable, outputDir) {
         supplierRefreshLoaded: typeof requireApp('./desktop/supplier-refresh.js').applyRefresh === 'function',
         singleTaskResumeLoaded: typeof requireApp('./desktop/buyer-engine.js').BuyerEngine.prototype.continueTask === 'function',
         colorIntersectionLoaded: typeof requireApp('./desktop/sku-intersection.js').alignColors === 'function',
-        supplierDetailReviewLoaded: typeof requireApp('./desktop/buyer-providers.js').createBuyerProviders({}).reviewSupplierDetails === 'function',
+        supplierDetailReviewLoaded: typeof buyerProviders.reviewSupplierDetails === 'function',
+        taobaoGalleryFallbackLoaded: typeof buyerProviders.collectTaobaoGallery === 'function',
         buyerMappingLoaded: typeof requireApp('./desktop/buyer-mapping.js').rankSuppliers === 'function',
         buyerDraftViewLoaded: typeof requireApp('./desktop/buyer-draft-view.js').normalizeDraftDetail === 'function'
       };
@@ -78,6 +82,7 @@ async function checkPackagedStartup(executable, outputDir) {
     assert.equal(runtime.singleTaskResumeLoaded,true);
     assert.equal(runtime.colorIntersectionLoaded, true);
     assert.equal(runtime.supplierDetailReviewLoaded, true);
+    assert.equal(runtime.taobaoGalleryFallbackLoaded, true);
     assert.equal(runtime.buyerMappingLoaded, true);
     assert.equal(runtime.buyerDraftViewLoaded, true);
     // The login form is parsed before the scripts at the end of the document.

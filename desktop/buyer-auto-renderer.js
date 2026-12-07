@@ -64,23 +64,35 @@
     if(task.readOnly||!['collection','collection_wait'].includes(task.automation?.step))return '';
     const a = task.automation, paused = snapshot?.buyerAutomation?.paused;
     const stopped = ['attention','stopped'].includes(a.state);
-    const retryPreflight = a.step === 'collection' && !a.collectionExternalId
+    const usingGallery = a.collectionPolling?.source==='taobao_browser';
+    const marketplaceUrl = a.marketplace?.url||task.marketplaceCandidate?.url||(task.sourceType==='taobao'?task.sourceUrl:'');
+    const canSwitch = marketplaceUrl&&['waiting','attention','stopped'].includes(a.state)&&!a.tags?.includes('采集记录冲突');
+    const pausedHere = paused&&!snapshot?.buyerAutomation?.singleTaskIds?.includes(task.id);
+    const retryPreflight = !usingGallery && a.step === 'collection' && !a.collectionExternalId
       && (stopped || ['queued','waiting'].includes(a.state) && a.collectionPolling?.state === 'query_error');
-    const queryButton = a.collectionExternalId
+    const queryButton = a.collectionExternalId && (!usingGallery || stopped || pausedHere)
       ? `<button type="button" class="secondary buyer-collection-query">${stopped ? '重试查询原记录' : '立即查询采集结果'}</button>`
       : '';
+    const galleryButton = usingGallery
+      ? stopped || pausedHere
+        ? '<button type="button" class="secondary buyer-collection-taobao">继续从淘宝补采</button>' : ''
+      : canSwitch ? '<button type="button" class="secondary buyer-collection-taobao">从淘宝补采完整资料</button>' : '';
+    const openPage = usingGallery && stopped && marketplaceUrl
+      ? `<button type="button" class="secondary buyer-open-source" data-url="${esc(marketplaceUrl)}">打开原淘宝商品检查</button>` : '';
     const retryButton = retryPreflight ? '<button type="button" class="secondary buyer-detail-retry">立即重试采集</button>'
-      : a.collectionExternalId && stopped ? '<button type="button" class="secondary buyer-detail-retry">仅继续当前商品</button>' : '';
+      : !usingGallery && a.collectionExternalId && stopped ? '<button type="button" class="secondary buyer-detail-retry">仅继续当前商品</button>' : '';
     const resumeButton = paused ? '<button type="button" class="secondary buyer-detail-resume">继续全部队列</button>' : '';
-    const note = a.collectionExternalId ? '仅查询本商品原采集记录。'
+    const note = usingGallery ? '沿用当前商品和已确认的套图。缺少图片或必填资料时会停在待处理。'
+      : a.collectionExternalId ? '仅查询本商品原采集记录。'
       : retryPreflight ? '先查同一商品，确认无采集记录后再提交。' : '';
-    return `<div class="buyer-task-actions buyer-collection-actions">${queryButton}${retryButton}${resumeButton}${note ? `<small>${note}</small>` : ''}</div>`;
+    return `<div class="buyer-task-actions buyer-collection-actions">${queryButton}${galleryButton}${openPage}${retryButton}${resumeButton}${note ? `<small>${note}</small>` : ''}</div>`;
   }
   function detailRetryActions(task) {
     const a = task.automation;
     if (task.readOnly || a.state !== 'attention' || ['collection','collection_wait'].includes(a.step)) return '';
     if (a.step === 'draft_review') return '<div class="buyer-task-actions"><button type="button" class="secondary buyer-open-drafts">打开互拓草稿箱</button></div>';
-    const label = a.productSubmission?.state === 'not_sent' ? '重试保存到待审核'
+    const label = a.tags?.includes('淘宝图库上传待继续') ? '重试上传淘宝图片'
+      : a.productSubmission?.state === 'not_sent' ? '重试保存到待审核'
       : a.step === 'verify' && a.productAttempt ? '重试查询待审核回执' : '仅继续当前商品 / 重试未完成项';
     return `<div class="buyer-task-actions"><button type="button" class="secondary buyer-detail-retry">${label}</button></div>`;
   }
@@ -596,6 +608,12 @@
   function collectionStatus(task){
     const a=task.automation,p=a.collectionPolling;if(!['collection','collection_wait'].includes(a.step))return '';
     const time=value=>Number.isFinite(Date.parse(value||''))?new Date(value).toLocaleString('zh-CN',{hour12:false}):'尚未查询';
+    if(p?.source==='taobao_browser'){
+      return `<div class="buyer-collection-status"><h3>从淘宝补采完整资料</h3>
+        <p>${esc(a.error||a.waitingReason||'正在读取原淘宝商品的主图、色图和详情图。')}</p>
+        <p class="muted">${esc(p.fallbackReason||'')}${a.collectionExternalId?' · 原互拓采集 ID '+esc(a.collectionExternalId):''}</p>
+        ${collectionActions(task)}</div>`;
+    }
     let status = '正常每30秒查询，取得资料后自动继续。';
     if (a.state === 'attention') status = a.collectionExternalId ? '请处理采集异常后重新查询原记录。' : '请处理采集异常后重试采集。';
     else if (snapshot?.buyerAutomation?.paused && !snapshot.buyerAutomation.singleTaskIds?.includes(task.id)) status = '自动队列已暂停。';
@@ -789,7 +807,7 @@
     if(!platforms&&task.automation.platformResults?.length){const wrapper=document.createElement('div');wrapper.innerHTML=supplierDiagnostics(task);platforms=wrapper.firstElementChild;platforms.dataset.detailViews='platforms';body.append(platforms);}
     if(!$('buyerDetailCandidates')&&task.automation.supplierDetails?.images?.length){const gallery=document.createElement('section');gallery.id='buyerDetailImages';gallery.dataset.detailViews='candidates';gallery.innerHTML='<h3>当前供应商商品图片（'+task.automation.supplierDetails.images.length+' 张）</h3><div class="buyer-gallery-grid"></div><p role="status"></p><button type="button" class="secondary buyer-detail-gallery-more">继续加载图片</button>';gallery.querySelector('button').onclick=()=>loadDetailGallery(task,gallery);body.append(gallery);}
     const a=task.automation;const primaryForm=$('buyerSupplyFactsForm')||a.step==='mapping'&&$('buyerMappingExceptions');
-    const overview=$('buyerDetailOverview');if(overview){overview.classList.add('buyer-detail-compact');if(primaryForm)for(const p of overview.querySelectorAll(':scope>p'))if(p.textContent===taskMessage(a))p.remove();if(primaryForm)overview.querySelector('.buyer-detail-retry')?.closest('.buyer-task-actions')?.remove();const location=overview.querySelector('.buyer-manual-decision');if(location){location.textContent='当前供货商：'+(a.facts?.supplierName||a.supplierDetails?.shopName||a.supplier?.shopName||'待取得')+' · '+(a.facts?.articleNo||a.supplierDetails?.sku||task.articleNo||'货号待取得');}}
+    const overview=$('buyerDetailOverview');if(overview){overview.classList.add('buyer-detail-compact');if(primaryForm&&!a.tags?.includes('淘宝图库上传待继续')){for(const p of overview.querySelectorAll(':scope>p'))if(p.textContent===taskMessage(a))p.remove();overview.querySelector('.buyer-detail-retry')?.closest('.buyer-task-actions')?.remove();}const location=overview.querySelector('.buyer-manual-decision');if(location){location.textContent='当前供货商：'+(a.facts?.supplierName||a.supplierDetails?.shopName||a.supplier?.shopName||'待取得')+' · '+(a.facts?.articleNo||a.supplierDetails?.sku||task.articleNo||'货号待取得');}}
     if(overview){overview.querySelector(':scope>p:first-child')?.remove();if(!overview.textContent.trim())overview.dataset.detailEmpty='1';}
     const erp=$('buyerErpProcessing');if(erp){const intro=erp.querySelector(':scope>p.muted');if(intro){const details=document.createElement('details');details.innerHTML='<summary>处理方式说明</summary>';intro.before(details);details.append(intro);}}
     selectDetailView(detailViews.get(task.id)||'overview');
@@ -847,6 +865,16 @@
   }
   document.addEventListener('click',event=>{
     if(event.target.closest('.buyer-source-gallery-retry')){if(currentTask)void loadComparisonImages(currentTask);return;}
+    const collectGallery=event.target.closest('.buyer-collection-taobao');
+    if(collectGallery){
+      const id=collectGallery.closest('[data-buyer-task]')?.dataset.buyerTask||currentTask?.id;
+      if(id)void action(collectGallery,async()=>{
+        await window.desktop.collectBuyerTaobaoGallery(id);
+        if($('buyerAutoDetailDialog').open&&currentTask?.id===id)showDetail(await window.desktop.buyerTaskDetail(id));
+        return '已安排从原淘宝商品补采图库。请保持配对浏览器在线。';
+      });
+      return;
+    }
     const galleryImage=event.target.closest('.buyer-gallery-grid img,.buyer-compare-image,[data-source-preview]');if(galleryImage?.closest('.buyer-detail-gallery-image'))return;if(galleryImage){if(galleryImage.dataset.fullSide&&currentTask){const taskId=currentTask.id,kind=currentTask.automation.step==='marketplace'?'taobao':'supplier';showBuyerGalleryImage(galleryImage,()=>window.desktop.buyerFullComparisonImage(taskId,Number(galleryImage.dataset.fullCandidate||0),galleryImage.dataset.fullSide,Number(galleryImage.dataset.fullIndex),kind));}else showBuyerGalleryImage(galleryImage);return;}
     const button=event.target.closest('.buyer-supplier-recollect,.buyer-filter-change,.buyer-supplier-review,.buyer-defer-candidate,.buyer-gallery-more,.buyer-plugin-help,.buyer-open-source,.buyer-detail-retry,.buyer-platform-login,.buyer-retry-platform-search,.buyer-confirm-candidate,.buyer-more-candidates,.buyer-open-comparison,.buyer-open-comparison-card,.buyer-open-candidate,.buyer-reject-candidate,.buyer-restore-candidate,.buyer-load-gallery,.buyer-taobao-verification,.buyer-marketplace-page,.buyer-marketplace-review,.buyer-collection-query,.buyer-detail-resume');if(!button)return;
     if(button.classList.contains('buyer-supplier-recollect')){void action(button,async()=>{const mode=button.dataset.refreshMode||'all';if(mode==='all'&&!await confirmRecollect())return '';if(detailDirty)await saveCurrentFormDraft();const result=await window.desktop.recollectBuyerSupplier(currentTask.id,{mode});snapshot=await window.desktop.snapshot();showDetail(await window.desktop.buyerTaskDetail(currentTask.id));return result.supplierBlocked?(currentTask.automation.error||'请处理发货地后继续。'):'已排队读取当前供应商资料，读取完成前保留原资料；仅处理这件商品。';});return;}

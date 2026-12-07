@@ -1,6 +1,6 @@
 const crypto=require('node:crypto');
 const sales=require('../taobao-sales');
-const {downloadCandidate,validateQuery}=require('./images');
+const {downloadCandidate,downloadTaobaoImage,validateQuery}=require('./images');
 const {invokeJson}=require('./models');
 const {retryModelJson}=require('./model-retry');
 const {runMappingModel}=require('./model-fallback');
@@ -11,6 +11,7 @@ const {sourceLink}=require('./buyer-import');
 const {safeItem,safePlatformSearches}=require('./bridge-server');
 const supplierSearch=require('./supplier-search');
 const supplierChange=require('./supplier-change');
+const taobaoGallery=require('./taobao-gallery');
 const candidatePolicy=require('../candidate-policy');
 const exceptions=require('./mapping-exceptions');
 const { preferredMappingFields } = require('./buyer-memory');
@@ -45,16 +46,16 @@ function selectSupplierImageIndices(details,maximum=4){
   if(maximum<=1)return[candidates[0]];
   return[...new Set(Array.from({length:maximum},(_,index)=>candidates[Math.round(index*(candidates.length-1)/(maximum-1))]))];
 }
-const publicSource=result=>{
+const publicSource=(result,imageLimit=60)=>{
   if(!result||typeof result!=='object'||Array.isArray(result))throw new Error('商品页面资料无效');
   const source=sourceLink(result.url);if(!source)throw new Error('商品页面未返回有效来源地址');
   const imageHosts=['wsy.com','17qcc.com','17zwd.com','e3hui.com','e3hui.cn','ximgs.net','alicdn.com','taobaocdn.com','tbcdn.cn','ecombdimg.com','byteimg.com','douyinpic.com'];
-  const images=(Array.isArray(result.images)?result.images:[]).filter(value=>{try{const u=new URL(value);return u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&imageHosts.some(domain=>u.hostname===domain||u.hostname.endsWith('.'+domain));}catch{return false;}}).slice(0,60);
-  const cleanImages=values=>(Array.isArray(values)?values:[]).filter(value=>images.includes(value)).slice(0,60);
+  const images=(Array.isArray(result.images)?result.images:[]).filter(value=>{try{const u=new URL(value);return u.protocol==='https:'&&!u.username&&!u.password&&!u.port&&imageHosts.some(domain=>u.hostname===domain||u.hostname.endsWith('.'+domain));}catch{return false;}}).slice(0,imageLimit);
+  const cleanImages=values=>(Array.isArray(values)?values:[]).filter(value=>images.includes(value)).slice(0,imageLimit);
   const imageGroups=result.imageGroups&&typeof result.imageGroups==='object'?Object.fromEntries(['main','colors','details'].map(key=>[key,cleanImages(result.imageGroups[key])])):{};
   const colorOptions=(Array.isArray(result.colorOptions)?result.colorOptions:[]).slice(0,80).filter(row=>row&&typeof row.name==='string'&&(result.colors||[]).includes(row.name)).map(row=>({name:row.name.slice(0,100),image:images.includes(row.image)?row.image:''}));
   const quality=result.quality&&typeof result.quality==='object'?{state:['complete','partial'].includes(result.quality.state)?result.quality.state:'partial',pageRole:['source','supplier'].includes(result.quality.pageRole)?result.quality.pageRole:'source',missingFields:(Array.isArray(result.quality.missingFields)?result.quality.missingFields:[]).slice(0,20).map(value=>String(value).slice(0,80)),imageCoverage:result.quality.imageCoverage&&typeof result.quality.imageCoverage==='object'?{detailNodes:Math.max(0,Math.min(500,Number(result.quality.imageCoverage.detailNodes)||0)),detailImages:Math.max(0,Math.min(500,Number(result.quality.imageCoverage.detailImages)||0)),placeholders:Math.max(0,Math.min(500,Number(result.quality.imageCoverage.placeholders)||0)),complete:result.quality.imageCoverage.complete===true}:null}:null;
-  return{...source,url:source.sourceUrl,title:String(result.title||'').slice(0,1000),sku:String(result.sku||'').slice(0,200),shopName:String(result.shopName||'').slice(0,300),boothName:String(result.boothName||'').slice(0,300),address:String(result.address||'').slice(0,300),price:typeof result.price==='number'&&result.price>0?result.price:null,priceType:['supply','tiered'].includes(result.priceType)?result.priceType:'supply',priceTiers:(Array.isArray(result.priceTiers)?result.priceTiers:[]).slice(0,40).map(row=>({price:Number.isFinite(Number(row?.price))?Number(row.price):null,quantity:String(row?.quantity||'').slice(0,100)})).filter(row=>row.price>0),resaleFloor:typeof result.resaleFloor==='number'&&result.resaleFloor>0?result.resaleFloor:null,colors:(Array.isArray(result.colors)?result.colors:[]).slice(0,80).map(value=>String(value).slice(0,100)),sizes:(Array.isArray(result.sizes)?result.sizes:[]).slice(0,80).map(value=>String(value).slice(0,100)),quality,imageGroups,colorOptions,description:String(result.description||'').slice(0,6000),visibleText:String(result.visibleText||'').slice(0,40000),attributes:(Array.isArray(result.attributes)?result.attributes:[]).slice(0,80).map(value=>String(value).slice(0,500)),images,salesText:String(result.salesText||'').slice(0,200),collectedAt:new Date().toISOString()};
+  return{...source,url:source.sourceUrl,title:String(result.title||'').slice(0,1000),sku:String(result.sku||'').slice(0,200),shopName:String(result.shopName||'').slice(0,300),boothName:String(result.boothName||'').slice(0,300),address:String(result.address||'').slice(0,300),price:typeof result.price==='number'&&result.price>0?result.price:null,priceType:['supply','tiered'].includes(result.priceType)?result.priceType:'supply',priceTiers:(Array.isArray(result.priceTiers)?result.priceTiers:[]).slice(0,40).map(row=>({price:Number.isFinite(Number(row?.price))?Number(row.price):null,quantity:String(row?.quantity||'').slice(0,100)})).filter(row=>row.price>0),resaleFloor:typeof result.resaleFloor==='number'&&result.resaleFloor>0?result.resaleFloor:null,colors:(Array.isArray(result.colors)?result.colors:[]).slice(0,80).map(value=>String(value).slice(0,100)),colorOptions,selectedColors:(Array.isArray(result.selectedColors)?result.selectedColors:[]).slice(0,20).map(value=>String(value).slice(0,100)),sizes:(Array.isArray(result.sizes)?result.sizes:[]).slice(0,80).map(value=>String(value).slice(0,100)),quality,imageGroups,description:String(result.description||'').slice(0,6000),visibleText:String(result.visibleText||'').slice(0,40000),attributes:(Array.isArray(result.attributes)?result.attributes:[]).slice(0,80).map(value=>String(value).slice(0,500)),images,salesText:String(result.salesText||'').slice(0,200),collectedAt:new Date().toISOString()};
 };
 function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeCropStore,memory,signal,onTaskUpdated=async()=>{},now=Date.now}){
   const colorAnalyses=new Map();
@@ -99,13 +100,18 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
     const saved=task.automation.checkpoints?.[slot];
     if(saved?.error)throw tagError(saved.error,pageErrorTag(saved.error));
     if(saved?.result)return saved.result;
-    const current=bridge.snapshot().browserCommands.find(command=>command.id===saved?.commandId);
+    const snapshot=bridge.snapshot();
+    const current=snapshot.browserCommands.find(command=>command.id===saved?.commandId);
     if(current?.status==='failed')throw tagError(current.error||'浏览器采集失败','页面采集失败');
-    const client=bridge.snapshot().browserClient;
-    if(['update_required','unverified'].includes(client?.state)){
+    const client=snapshot.browserClient;
+    const gallery=[taobaoGallery.gallerySlot,taobaoGallery.colorRefreshSlot].includes(slot);
+    const incompatible=['update_required','unverified'].includes(client?.state);
+    if(!gallery&&incompatible){
       if(current)await bridge.failBuyerBrowserCommand(current.id,client.message);
       throw tagError(client.message,client.state==='update_required'?'插件需要更新':'插件版本待确认');
     }
+    const galleryNeedsUpdate=gallery&&(incompatible||client?.state==='ready'&&!client.taobaoGallery);
+    const galleryUpdateMessage='等待支持淘宝补采的插件接单，请更新插件文件并在浏览器重新加载。';
     const waiting=async command=>{
       const online=now()-Date.parse(bridge.snapshot().lastBrowserSeen)<90000;
       let reason,tag='';
@@ -115,12 +121,12 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
         // Use the original creation time as an overall bound: a re-claim cannot extend it forever.
         if(now()-Date.parse(command.claimedAt)>timeout||now()-Date.parse(command.createdAt)>10*60000)tag='页面采集超时';
       }else{
-        reason=online?'等待浏览器插件接单，前面的平台任务完成后自动继续':'等待浏览器插件连接：请在装有找商品插件的浏览器打开工作台并连接桌面端';
+        reason=galleryNeedsUpdate?galleryUpdateMessage:online?'等待浏览器插件接单，前面的平台任务完成后自动继续':'等待浏览器插件连接：请在装有找商品插件的浏览器打开工作台并连接桌面端';
         if(!online&&now()-Date.parse(command.createdAt)>90000)tag='浏览器插件未连接';
-        else if(now()-Date.parse(command.createdAt)>10*60000)tag='浏览器队列等待超时';
+        else if(now()-Date.parse(command.createdAt)>10*60000)tag=galleryNeedsUpdate?'插件需要更新':'浏览器队列等待超时';
       }
       if(tag){
-        const error=tag==='浏览器插件未连接'?'浏览器插件未连接或连接已中断，请打开插件工作台连接桌面端后继续原任务':tag==='页面采集超时'?'浏览器已接单但平台页面长时间未回执，请检查页面登录或验证后继续原任务':'浏览器长时间未接单，请检查插件工作台后继续原任务';
+        const error=tag==='插件需要更新'?galleryUpdateMessage:tag==='浏览器插件未连接'?'浏览器插件未连接或连接已中断，请打开插件工作台连接桌面端后继续原任务':tag==='页面采集超时'?'浏览器已接单但平台页面长时间未回执，请检查页面登录或验证后继续原任务':'浏览器长时间未接单，请检查插件工作台后继续原任务';
         const stopped=await bridge.failBuyerBrowserCommand(command.id,error);
         if(stopped)throw tagError(error,tag);
       }
@@ -129,6 +135,37 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
     if(current&&['queued','claimed'].includes(current.status))return waiting(current);
     if(saved?.commandId&&current?.status==='accepted')throw tagError('浏览器回执未保存，请重试当前步骤','采集回执缺失');
     try{const command=await bridge.enqueueBuyerBrowser({buyerTaskId:task.id,slot,supplierRevision:task.automation.supplierChangeRevision||0,...input});await checkpoint(task,slot,{commandId:command.id});return waiting(command);}catch(error){if(/队列已满/.test(error.message))return{waiting:true,reason:'等待前面的浏览器采集任务完成，随后自动接单'};throw error;}
+  }
+  async function queueTaobaoColorRefresh(task){
+    const detailUrl=task.automation.marketplace?.url;
+    if(!taobaoGallery.galleryCommandMatches(task,{detailUrl,platform:'taobao',slot:taobaoGallery.colorRefreshSlot}))throw Error('当前商品不满足原淘宝颜色补读条件');
+    const key=taobaoGallery.colorRefreshSlot,saved=task.automation.checkpoints?.[key];
+    const current=bridge.snapshot().browserCommands.find(command=>command.id===saved?.commandId);
+    if(saved?.result){
+      const detail=await taobaoGallery.mergeColorRefresh(workflow,task,saved.result,{signal,download:downloadTaobaoImage});
+      const refreshed=workflow.task(task.id);
+      await workflow.patchAutomation(task.id,{checkpoints:{...refreshed.automation.checkpoints,[key]:null},colorAlignmentReview:null},'');
+      const latest=workflow.task(task.id);
+      if(marketplaceColors(latest.automation.collection).some(row=>row.image))await prepareColors(latest,{retry:true});
+      return{state:'complete',addedColors:detail.addedColors};
+    }
+    if(saved?.commandId&&['queued','claimed'].includes(current?.status))return{state:'waiting'};
+    if(saved&&(saved.error||!current||current.status==='failed'||current.status==='accepted'&&!saved.result)){
+      if(current?.status==='queued'||current?.status==='claimed')await bridge.failBuyerBrowserCommand(current.id,'买手已重新请求淘宝颜色图，旧请求停止接收');
+      await workflow.patchAutomation(task.id,{checkpoints:{...task.automation.checkpoints,[key]:null}},'');
+    }
+    const page=await browserStep(task,key,{kind:'buyer-source',platform:'taobao',detailUrl});
+    if(page.waiting)return{state:'waiting'};
+    return{state:'ready'};
+  }
+  function taobaoColorRefreshStatus(task){
+    const key=taobaoGallery.colorRefreshSlot,saved=task.automation?.checkpoints?.[key];
+    if(!saved?.commandId)return null;
+    if(saved.result)return{state:'ready'};
+    if(saved.error)return{state:'failed',error:saved.error};
+    const command=(bridge.snapshot?.()?.browserCommands||[]).find(row=>row.id===saved.commandId);
+    if(['queued','claimed'].includes(command?.status))return{state:'waiting'};
+    return{state:'failed',error:command?.error||'淘宝颜色图采集回执中断，请重新补读。'};
   }
   async function compare(task,kind,items,slot){
     const eligible=item=>visible(item,task);
@@ -221,7 +258,12 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
     if(cached?.signature===signature&&!retry)return cached;
     const key=task.id+signature;if(colorAnalyses.has(key))return colorAnalyses.get(key);
     const pending=(async()=>{
-      let plan,state='ready',error='',supplierOptions=supplierColorOptions(a.supplierDetails,a.facts?.colors);const cache=new Map(),download=async url=>{if(!cache.has(url))cache.set(url,downloadCandidate(url,signal).then(image=>image.dataUrl));return cache.get(url);},invoke=request=>invokeModelJson(task,'mapping_colors',request,mappingModelConfig());
+      let plan,state='ready',error='',supplierOptions=supplierColorOptions(a.supplierDetails,a.facts?.colors);
+      const cache=new Map(),download=async url=>{
+        if(!cache.has(url))cache.set(url,(async()=>await taobaoGallery.galleryImage(workflow,task,url)||(await downloadCandidate(url,signal)).dataUrl)());
+        return cache.get(url);
+      };
+      const invoke=request=>invokeModelJson(task,'mapping_colors',request,mappingModelConfig());
       try{supplierOptions=await recoverSupplierColorImages({details:a.supplierDetails,names:a.facts?.colors,download,invoke});plan=await alignColors({supplierNames:a.facts?.colors,collectionColors:marketplaceColors(a.collection),supplierOptions,download,invoke});}
       catch(e){if(signal?.aborted)throw e;state='error';error=String(e.message||e).slice(0,500);plan=planColors(a.facts?.colors,marketplaceColors(a.collection));}
       const current=workflow.task?.(task.id)||task;if(exceptions.colorSignature(current)!==signature)throw Error('商品颜色资料已变化，请重新读取颜色建议');
@@ -341,15 +383,17 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
       }
       const form=makeMappingForm(task,catalog,controls,category);
       const a=task.automation,optionsMessage=optionNotes.join(' ');
+      const colorRefresh=taobaoColorRefreshStatus(task);
       const supplierPending=!a.supplierMapping&&!a.manualSupplierMapping;
       if(optionsMessage)form.missing.push(optionsMessage);
       if(supplierPending)form.missing.push('请选择当前商品的互拓供应商档案');
       const lastSubmission=a.productSubmissionHistory?.at(-1)?.submission;
       const reviewNotes=[...new Set([...(a.mapped?.missing||[]),...(a.missing||[])].filter(message=>
-        /尺码字典不匹配|缺少尺码参考图|尺码裁切尚未上传|货号契约|类别评分规则|缺少登录买手身份|套图缺少|重新核对人工待补项/.test(message)))];
+        /尺码字典不匹配|缺少尺码参考图|尺码裁切尚未上传|货号契约|完整资料|类别评分规则|缺少登录买手身份|套图缺少|重新核对人工待补项/.test(message)))];
       const prefill={available:!!category&&!!controls&&catalog.dictionaries.length>0,state:mappingPrefillStatus(task,form)};
       if(lastSubmission?.state==='rejected'&&lastSubmission.code===400)reviewNotes.unshift('互拓退回了本次商品资料，请检查已填内容后继续。');
       return {...form,categorySignature:exceptions.categorySignature(task),categoryOptions:categories.map(({categoryName,categoryAb})=>({name:categoryName,code:categoryAb})),
+        browserColorRefresh:taobaoGallery.galleryCommandMatches(task,{detailUrl:a.marketplace?.url,platform:'taobao',slot:taobaoGallery.colorRefreshSlot})?colorRefresh||{state:'idle'}:null,
         categoryPrompt:category?'':choice?'原选择已不在当前互拓类别中，请重新选择。':'请选择与当前商品相符的互拓类别。',
         controlsReady:!!controls,optionsMessage,supplierPending,reviewNotes,prefill};
     },
@@ -402,6 +446,25 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
       const expected=exceptions.signature(task);if(input.signature&&input.signature!==expected)throw Error('商品资料已变化，请重新打开待补项');
       const a=task.automation;
       let refreshMessage='';
+      if(input.browserRefresh===true){
+        const result=await queueTaobaoColorRefresh(task);
+        const form=await this.mappingExceptionForm(workflow.task(task.id));
+        const refreshMessage=result.state==='waiting'?'正在配对浏览器中读取原淘宝商品SKU颜色图。':result.state==='complete'?'已从淘宝SKU补入 '+result.addedColors+' 张颜色图，请核对配对。':'已安排从原商品读取颜色图片。';
+        return {...form,colorRefreshState:result.state==='complete'?'complete':result.state==='waiting'?'waiting':'idle',refreshMessage};
+      }
+      if(input.browserRefreshCheck===true){
+        const status=taobaoColorRefreshStatus(task);
+        if(status?.state==='waiting')return {...await this.mappingExceptionForm(task),colorRefreshState:'waiting',refreshMessage:'正在配对浏览器中读取原淘宝商品SKU颜色图。'};
+        if(status?.state==='failed')return {...await this.mappingExceptionForm(task),colorRefreshState:'failed',refreshMessage:status.error};
+        const page=task.automation.checkpoints?.[taobaoGallery.colorRefreshSlot]?.result;
+        if(!page)return {...await this.mappingExceptionForm(task),colorRefreshState:'idle'};
+        const detail=await taobaoGallery.mergeColorRefresh(workflow,task,page,{signal,download:downloadTaobaoImage});
+        const refreshed=workflow.task(task.id);
+        await workflow.patchAutomation(task.id,{checkpoints:{...refreshed.automation.checkpoints,[taobaoGallery.colorRefreshSlot]:null},colorAlignmentReview:null},'');
+        const latest=workflow.task(task.id);
+        if(marketplaceColors(latest.automation.collection).some(row=>row.image))await prepareColors(latest,{retry:true});
+        return {...await this.mappingExceptionForm(workflow.task(task.id)),colorRefreshState:'complete',refreshMessage:'已从淘宝SKU补入 '+detail.addedColors+' 张颜色图，请核对配对。'};
+      }
       if(input.refresh===true){
         const id=String(a.collectionExternalId||a.collection?.externalId||'');
         const {normalizeCollection,externalIdFromUrl}=await import('./erp/contract.mjs');
@@ -505,7 +568,9 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
     },
     async recover(task){
       const a=task.automation,checkpoints={...a.checkpoints};
-      const slot={source:'source',supplier_search:'search',supplier_details:'supplier'}[a.step];if(slot){
+      const retryGallery=taobaoGallery.isTaobaoGallery(a.collectionPolling)&&['collection','collection_wait'].includes(a.step);
+      const slot=retryGallery&&!a.tags?.includes('淘宝图库下载待继续')
+        ?taobaoGallery.gallerySlot:{source:'source',supplier_search:'search',supplier_details:'supplier'}[a.step];if(slot){
         if(checkpoints[slot]?.commandId)await bridge.failBuyerBrowserCommand(checkpoints[slot].commandId,'已重试原任务，旧采集命令停止接收回执');
         delete checkpoints[slot];
       }
@@ -539,12 +604,14 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
       const revision=command.supplierRevision||0;if(revision!==(task.automation.supplierChangeRevision||0))throw new Error('供应商已更换，旧流程回执已过期');
       const saved=task.automation.checkpoints?.[command.slot];if(saved?.commandId&&saved.commandId!==command.id)throw new Error('买手页面采集回执已过期');
       if(command.kind==='buyer-supplier-search'&&saved?.requestId&&command.searchRequestId!==saved.requestId)throw new Error('平台补搜回执已过期');
+      const gallery=command.slot===taobaoGallery.gallerySlot,colorRefresh=command.slot===taobaoGallery.colorRefreshSlot;
+      if((gallery||colorRefresh)&&!taobaoGallery.galleryCommandMatches(task,command))throw new Error('淘宝补采与当前商品不一致，拒绝旧回执');
       let clean=null;
       if(result&&command.kind==='buyer-source'){
-        clean=publicSource(result);const expected=sourceLink(command.detailUrl);if(clean.sourceType!==expected.sourceType)throw new Error('商品页面平台不一致');
+        clean=publicSource(result,gallery||colorRefresh?taobaoGallery.galleryLimit:60);const expected=sourceLink(command.detailUrl);if(clean.sourceType!==expected.sourceType)throw new Error('商品页面平台不一致');
         if(clean.sourceType==='taobao'&&new URL(clean.url).searchParams.get('id')!==new URL(command.detailUrl).searchParams.get('id'))throw new Error('商品页面ID与当前任务不一致');
         if(['wsy','zwd','qcc','e3hui'].includes(clean.sourceType)){const actual=new URL(clean.url),requested=new URL(command.detailUrl);if(actual.pathname.replace(/\/$/,'')!==requested.pathname.replace(/\/$/,''))throw new Error('供应商详情跳转到其他页面，未采集到原商品');for(const key of ['id','goodsId','goods_id','productId'])if(requested.searchParams.has(key)&&requested.searchParams.get(key)!==actual.searchParams.get(key))throw new Error('供应商商品ID不一致');}
-        if(command.slot!=='source'&&clean.address){
+      if(!gallery&&!colorRefresh&&command.slot!=='source'&&clean.address){
           if(bridge.updateBuyerCandidateAddress)await bridge.updateBuyerCandidateAddress(task.id,command.platform,command.detailUrl,clean.address);
           const patch={searchCandidates:(task.automation.searchCandidates||[]).map(item=>item.platform===command.platform&&item.detailUrl===command.detailUrl?{...item,address:clean.address}:item)};
           if(task.automation.supplier?.platform===command.platform&&task.automation.supplier?.detailUrl===command.detailUrl)patch.supplier={...task.automation.supplier,address:clean.address};
@@ -577,6 +644,12 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
           platformSearches=safePlatformSearches(records.map(row=>({...row,platform:row.key,selected:selected.includes(row.key),reportedTotal:row.total})));
         }
         clean={items:merged,records,platformSearches,searchedPlatforms:selected};
+      }
+      if(colorRefresh){
+        if(error){await checkpoint(task,command.slot,{commandId:command.id,error:String(error).slice(0,200)},revision);return;}
+        if(!clean||command.kind!=='buyer-source'||clean.quality?.state!=='complete'||!clean.colorOptions?.some(row=>row.image))throw new Error('淘宝颜色图回执没有完整的SKU图片');
+        await checkpoint(task,command.slot,{commandId:command.id,result:clean,error:''},revision);
+        return;
       }
       await checkpoint(task,command.slot,{commandId:command.id,result:clean,error:String(error||'').slice(0,200)},revision);
     },
@@ -654,6 +727,17 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
     async convertDraftEntry(id,expectedRevision){const client=await settings.erp(),draft=await client.getDraft(id,signal);if(!draft||String(draft.id)!==String(id))throw new Error('互拓草稿不存在或无法读取');if(draft.draftState==='CONVERTED'&&draft.convertedProductId){const product=await client.productDetail(String(draft.convertedProductId),signal);if(!product?.productNo)throw new Error('草稿已转换，但产品编码回读失败');return{draftId:String(id),productId:String(draft.convertedProductId),productNo:product.productNo,productState:product.productState};}if(draft.draftState!=='DRAFT')throw new Error('草稿状态不是可转换的 DRAFT，请刷新详情确认，避免重复建品');const revision=Number(draft.draftVersion??draft.revision);if(!Number.isInteger(revision)||revision<1)throw new Error('草稿缺少有效版本号，无法安全转换');if(!Number.isInteger(expectedRevision)||expectedRevision!==revision)throw new Error('草稿资料版本已变化，请重新查看资料后再确认转换');let productId=String(draft.convertedProductId||'');if(!productId)productId=String(await client.convertDraft(id,revision,signal));if(!/^\d+$/.test(productId))throw new Error('草稿转换回执缺少有效产品编号');const product=await client.productDetail(productId,signal);if(!product?.productNo||![0,1].includes(product.productState))throw new Error('草稿已转换但产品池回读未通过，请刷新确认');return{draftId:String(id),productId,productNo:product.productNo,productState:product.productState};},
     collect:task=>collectionStep(task,false),
     pollCollection:task=>collectionStep(task,true),
+    ...(typeof bridge.enqueueBuyerBrowser==='function'?{
+      async collectTaobaoGallery(task){
+        const detailUrl=task.automation.marketplace?.url;
+        if(!taobaoGallery.galleryCommandMatches(task,{detailUrl,platform:'taobao'}))throw new Error('请确认原淘宝套图链接后再补采');
+        const page=await browserStep(task,taobaoGallery.gallerySlot,{kind:'buyer-source',platform:'taobao',detailUrl});
+        if(page.waiting)return page;
+        const gallery=await taobaoGallery.downloadGallery(workflow,task,page,{signal});
+        gallery.supplyBinding={signature:supplierChange.bindingSignature(task)};
+        return gallery;
+      }
+    }:{}),
     async map(task,{direct=false}={}){
       let client,catalog;
       try { client=await settings.erp();catalog=await settings.catalogs(signal); }
@@ -778,6 +862,7 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
         const result=buildPayload({mapping,facts,source:task.automation.source,marketplace:task.automation.marketplace,
           collection:{...collection,colors:marketplaceOptions,sizes:verifiedSizes?.length?verifiedSizes:collection.sizes},catalog,controls,settings:settings.value,supplier,colors,
           supplierImages:supplierDetails?.images,colorAlignment,manualWarehouse:manualCorrection?.fields?.storeHouse,materialChoices:mapping});
+        if(direct&&collection.origin==='taobao_browser')Object.assign(result.payload,{complete_state:0,stockCount:0});
         const payloadIssues=(direct?validateProductPayload:validateDraftPayload)(result.payload);
         const staleInputs=task.automation.manualMappingCorrections&&!manualCorrection?['供货资料或图片已变化，请重新核对人工待补项']:[];
         return {...result,...(staleInputs.length?{payload:null}:{}),mapping,missing:[...new Set([...staleInputs,...colorIssues,...result.missing,...payloadIssues])],
@@ -786,7 +871,12 @@ function createBuyerProviders({workflow,bridge,settings,model,mappingModel,sizeC
             ...(form.memoryFields?{memoryFields:form.memoryFields}:{})}};
       };
       const {result,autoFilled,diagnostic}=await fillMappingFields(task,{catalog,controls,category,supplier,colorAlignment,facts,supplierDetails,getImages,assess});
-      return {...result,evidence:{...result.evidence,erpSupplier:supplier,supplierSelection:{method:selected.method,evidence:selected.evidence},
+      let payload=result.payload;
+      if(direct&&collection.origin==='taobao_browser'&&!result.missing.length){
+        await workflow.patchAutomation(task.id,{waitingReason:'正在上传从淘宝下载的商品图片',inFlight:{kind:'erp-images'}},'正在上传从淘宝下载的商品图片');
+        payload=await taobaoGallery.uploadGallery(workflow,task,payload,client,signal);
+      }
+      return {...result,payload,evidence:{...result.evidence,erpSupplier:supplier,supplierSelection:{method:selected.method,evidence:selected.evidence},
         candidateCount:all.length,autoFilled,...(diagnostic||colorReview.error?{modelDiagnostic:diagnostic||colorReview.error}:{})}};
     },
     async prepare(payload){const {prepareDraftAttempt}=await import('./erp/contract.mjs');return prepareDraftAttempt(payload);},

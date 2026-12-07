@@ -11,6 +11,18 @@ const payload={company:'厦门',articleNo:'K2028JR',productType:'XXK',productTyp
 const product={id:'201',articleNo:payload.articleNo,supplierName:payload.supplierName,productNo:'GZ-XXK-1HYFS-K2028JR',productState:0};
 const response=data=>Response.json({code:0,data});
 
+test('完整资料 DTO 接受含连字符货号并检查主图、详情图数量与库存',async()=>{
+ const {validateProductPayload}=await import('../desktop/erp/contract.mjs');
+ const complete={...payload,articleNo:'26611-1',complete_state:0,stockCount:0,technology:'水洗',
+   publicPicInfo:{mainPic11:'',mainPic34:'https://hutuo-erp.oss-cn-shenzhen.aliyuncs.com/info/20261201/main.jpg',
+     detailPic:Array.from({length:10},(_,index)=>'https://hutuo-erp.oss-cn-shenzhen.aliyuncs.com/info/20261201/detail-'+index+'.jpg').join(',')}};
+ assert.deepEqual(validateProductPayload(complete),[]);
+ assert.ok(validateProductPayload({...complete,stockCount:null}).includes('库存数量须为非负整数'));
+ assert.ok(validateProductPayload({...complete,publicPicInfo:{...complete.publicPicInfo,detailPic:'one.jpg'}}).some(issue=>issue.includes('10至50张')));
+ assert.ok(validateProductPayload({...complete,publicPicInfo:{...complete.publicPicInfo,mainPic11:Array(6).fill('main.jpg').join(',')}}).includes('完整资料单个主图版式最多上传5张'));
+ assert.ok(validateProductPayload({...complete,complete_state:1}).includes('完整资料新增状态无效'));
+});
+
 test('直接保存0回执不能当产品ID；完整编码回读后才确认待审核',async()=>{
  const {ErpClient}=await import('../desktop/erp/client.mjs'),{prepareProductAttempt}=await import('../desktop/erp/contract.mjs');let writes=0,journal;const seen=[];
  const client=new ErpClient(config,{fetchImpl:async(url,options)=>{seen.push(url);if(url.endsWith('/product-addition/add')){writes++;assert.equal(journal.state,'submitting');return response(0);}if(url.endsWith('/pool-product/page')){assert.deepEqual(JSON.parse(options.body),{pageNo:1,pageSize:25,productState:'all',productNo:product.productNo,articleNo:product.articleNo});return response({list:[product],total:1});}return response(product);}});

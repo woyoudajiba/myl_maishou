@@ -3,7 +3,10 @@ const reliable=item=>item?.visualComparison?.verdict==='likely_same'&&Number.isF
 const terminal=new Set(['completed','attention','stopped']);
 const supplierSearch=require('./supplier-search');
 const supplierChange=require('./supplier-change');
+const taobaoGallery=require('./taobao-gallery');
 const candidatePolicy=require('../candidate-policy');
+const collectionSteps=new Set(['collection','collection_wait']);
+const crawlerFailure=error=>['ERP_COLLECTION_FAILED','ERP_COLLECTION_REJECTED'].includes(error.code);
 const hangzhouPendingTag='待确认杭州发货';
 function supplierDetailToken(task){
   const a=task?.automation,details=a?.supplierDetails,review=a?.supplierDetailReview;
@@ -22,6 +25,8 @@ function pendingSupplierDetailReview(task){
 }
 function hasCompletedCollection(task,facts=task.automation?.facts){
   const a=task.automation||{},collection=a.collection;
+  if(collection?.origin==='taobao_browser')return collection.sourceUrl===require('./buyer-links').sourceLink(a.marketplace?.url)?.sourceUrl
+    &&collection.supplyBinding?.signature===supplierChange.bindingSignature({...task,automation:{...a,facts}})&&!!collection.images?.length;
   try{
     const url=new URL(a.marketplace?.url),id=url.searchParams.get('id'),article=collection?.rawPrefill?.article_no||collection?.rawPrefill?.articleNo;
     const rebound=collection?.supplyBinding?.signature===supplierChange.bindingSignature(task)&&(a.supplierChangeHistory||[]).some(row=>row.id===collection?.supplyBinding?.historyId&&String(row.collectionExternalId)===id&&row.marketplace?.url===a.marketplace.url);
@@ -155,7 +160,10 @@ class BuyerEngine {
   }
   async queryCollection(id){
     const task=this.workflow.task(id),a=task?.automation;
-    if(!a||!['collection','collection_wait'].includes(a.step)||!a.collectionExternalId)throw new Error('当前商品没有可查询的原采集记录');
+    if(!a||!collectionSteps.has(a.step)||!a.collectionExternalId)throw new Error('当前商品没有可查询的原采集记录');
+    const usingGallery=taobaoGallery.isTaobaoGallery(a.collectionPolling);
+    const pausedHere=this.workflow.state.automationPaused&&!this.singleTasks.has(id);
+    if(usingGallery&&a.state!=='attention'&&!pausedHere)throw new Error('当前商品正在从淘宝补采图库，请等待本次补采完成');
     if(this.closed||this.signal?.aborted)throw new Error('当前会话已结束，请重新打开商品任务');
     if(this.busy.has(id))throw new Error('该商品正在查询或处理，请等待本次完成');
     this.busy.add(id);
@@ -165,13 +173,16 @@ class BuyerEngine {
       const value=await this.providers.pollCollection(task);
       if(this.closed||this.signal?.aborted)throw new Error('采集查询已取消，原任务进度保留');
       if(!value||value.waiting){
-        await this.scheduleCollection(task,value||{},'已手动查询原互拓采集记录');
-        return{state:'waiting',reason:task.automation.waitingReason,paused:this.workflow.state.automationPaused};
+        if(!usingGallery)await this.scheduleCollection(task,value||{},'已手动查询原互拓采集记录');
+        return{state:'waiting',reason:usingGallery?value?.reason:task.automation.waitingReason,paused:this.workflow.state.automationPaused};
       }
-      await this.next(task,'mapping',{collection:value,collectionPolling:{...a.collectionPolling,state:'ready',nextCheckAt:null,lastCheckedAt:new Date().toISOString(),checkCount:(a.collectionPolling?.checkCount||0)+1,lastError:''}},'手动查询已取得互拓资料，继续整理上架资料');
+      await this.next(task,'mapping',{collection:value,collectionPolling:{...a.collectionPolling,source:'erp',state:'ready',nextCheckAt:null,lastCheckedAt:new Date().toISOString(),checkCount:(a.collectionPolling?.checkCount||0)+1,lastError:''}},'手动查询已取得互拓资料，继续整理上架资料');
       return{state:'ready',paused:this.workflow.state.automationPaused};
     }catch(error){
-      if(!this.closed&&!this.signal?.aborted)await this.attention(task,error.tag||'采集查询失败',error.message||'采集查询失败',{collectionPolling:{...task.automation.collectionPolling,state:'failed',nextCheckAt:null,lastError:String(error.message||error).slice(0,240)}});
+      if(!this.closed&&!this.signal?.aborted&&!usingGallery){
+        if(crawlerFailure(error)&&await this.startTaobaoGallery(task,error.message))return{state:'waiting',reason:task.automation.waitingReason,paused:this.workflow.state.automationPaused};
+        await this.attention(task,error.tag||'采集查询失败',error.message||'采集查询失败',{collectionPolling:{...task.automation.collectionPolling,state:'failed',nextCheckAt:null,lastError:String(error.message||error).slice(0,240)}});
+      }
       throw error;
     }finally{this.busy.delete(id);this.kick();}
   }
@@ -217,11 +228,22 @@ class BuyerEngine {
       });
       await this.providers.onTaskUpdated?.(task);await this.continueTask(id);return;
     }
-    if(['collection','collection_wait'].includes(a.step)&&hasCompletedCollection(task)){
+    if(collectionSteps.has(a.step)&&hasCompletedCollection(task)){
       await this.workflow.patchAutomation(id,{step:'mapping',enabled:true,state:'queued',error:'',tags:[],inFlight:null,waitingReason:'',missing:[]},'沿用同一商品已完成的采集资料，继续整理互拓字段');
       await this.providers.onTaskUpdated?.(task);await this.continueTask(id);return;
     }
-    if(['collection','collection_wait'].includes(a.step)&&a.collectionExternalId){
+    if(collectionSteps.has(a.step)){
+      if(taobaoGallery.isTaobaoGallery(a.collectionPolling)){
+        const patch=await this.providers.recover?.(task)||{};
+        await this.workflow.patchAutomation(id,{...patch,state:'queued',enabled:true,error:'',tags:[],waitingReason:'等待浏览器重新读取原淘宝商品图库',
+          collectionPolling:{...a.collectionPolling,state:'browser_waiting',nextCheckAt:null,lastError:''}},'继续从原淘宝商品补采图库');
+        await this.providers.onTaskUpdated?.(task);return this.continueTask(id);
+      }
+      if(a.tags?.some(tag=>['互拓明确采集失败','互拓未接受采集'].includes(tag))&&await this.startTaobaoGallery(task,a.error)){
+        return this.continueTask(id);
+      }
+    }
+    if(collectionSteps.has(a.step)&&a.collectionExternalId){
       await this.workflow.patchAutomation(id,{step:'collection_wait',enabled:true,state:'waiting',error:'',tags:[],inFlight:null,waitingReason:'已恢复查询原采集记录',collectionPolling:{...a.collectionPolling,state:'waiting',nextCheckAt:new Date().toISOString(),lastError:''}},'继续查询原互拓采集记录，不重复提交');
       await this.providers.onTaskUpdated?.(task);await this.continueTask(id);return;
     }
@@ -436,10 +458,37 @@ class BuyerEngine {
       '互拓退回了本次商品资料，请检查已填内容后继续。');
   }
   kick(){if(this.closed||this.signal?.aborted)return;for(const id of this.singleTasks)if(!this.workflow.task(id)||terminal.has(this.workflow.task(id).automation?.state))this.singleTasks.delete(id);if(this.workflow.state.automationPaused&&!this.singleTasks.size)return;for(const task of [...this.workflow.state.tasks].sort((a,b)=>(this.lastTried.get(a.id)||0)-(this.lastTried.get(b.id)||0))){if(this.busy.size>=this.concurrency)break;if(this.workflow.state.automationPaused&&!this.singleTasks.has(task.id)||!task.automation?.enabled||terminal.has(task.automation.state)||this.busy.has(task.id)||this.collectionNotDue(task))continue;this.busy.add(task.id);this.lastTried.set(task.id,Date.now());void this.step(task).catch(error=>!this.closed&&!this.signal?.aborted?this.attention(task,error.tag||'处理失败',error.message||'商品处理失败'):undefined).finally(()=>{this.busy.delete(task.id);});}}
-  collectionNotDue(task){return ['collection','collection_wait'].includes(task.automation?.step)&&Date.parse(task.automation?.collectionPolling?.nextCheckAt)>Date.now();}
+  collectionNotDue(task){return collectionSteps.has(task.automation?.step)&&Date.parse(task.automation?.collectionPolling?.nextCheckAt)>Date.now();}
+  async requestTaobaoGallery(id) {
+    const task=this.workflow.task(id),a=task?.automation;
+    if(this.closed||this.signal?.aborted)throw new Error('当前会话已结束，请重新打开商品任务');
+    if(this.busy.has(id))throw new Error('当前商品正在查询或处理，请等本次完成');
+    if(!taobaoGallery.canCollectGallery(task)||a.tags?.includes('采集记录冲突'))throw new Error('请先核对当前商品的采集状态及淘宝套图链接');
+    if(taobaoGallery.isTaobaoGallery(a.collectionPolling))return this.retry(id);
+    if(!['waiting','attention','stopped'].includes(a.state))throw new Error('请等待互拓采集返回后再选择淘宝补采');
+    this.busy.add(id);
+    try{
+      await this.providers.validateTask?.(task);
+      if(await this.checkSupplierFilter(task))throw new Error(task.automation.error);
+      if(!await this.startTaobaoGallery(task,'买手选择从原淘宝商品补采'))throw new Error('当前商品无法切换到淘宝补采');
+    }finally{this.busy.delete(id);}
+    return this.continueTask(id);
+  }
+  async startTaobaoGallery(task, reason, polling=task.automation.collectionPolling) {
+    if(!this.providers.collectTaobaoGallery||!taobaoGallery.canCollectGallery(task)||taobaoGallery.isTaobaoGallery(polling))return false;
+    await this.workflow.patchAutomation(task.id,{
+      state:'queued',error:'',tags:[],waitingReason:'等待配对浏览器读取原淘宝商品图库',
+      collectionPolling:{...polling,source:'taobao_browser',state:'browser_waiting',nextCheckAt:null,lastError:'',
+        fallbackReason:String(reason||'互拓未取得采集资料').slice(0,240)}
+    },'互拓爬虫未取得资料，改用配对浏览器从原淘宝商品补采');
+    await this.providers.onTaskUpdated?.(task);
+    return true;
+  }
   async scheduleCollection(task,value,message=''){
     const a=task.automation,previous=a.collectionPolling||{},now=Date.now(),interval=value.pollAfterMs===60000?60000:30000;
     const polling={...previous,state:value.pollState||'waiting',externalId:value.externalId||a.collectionExternalId||'',startedAt:value.startedAt||previous.startedAt||new Date(now).toISOString(),lastCheckedAt:value.checked===false?previous.lastCheckedAt||null:new Date(now).toISOString(),nextCheckAt:new Date(now+interval).toISOString(),intervalMs:interval,checkCount:(previous.checkCount||0)+(value.checked===false?0:1),lastError:value.queryError||''};
+    if(value.checked!==false&&now-Date.parse(polling.startedAt)>=taobaoGallery.waitLimitMs
+      &&await this.startTaobaoGallery(task,'互拓采集超过 5 分钟（'+(value.reason||'仍无完整资料')+'）',polling))return;
     const reason=`${value.reason||'互拓正在采集商品资料'}；每${interval/1000}秒查询一次`;
     const changed=a.step!=='collection_wait'||previous.state!==polling.state;
     await this.workflow.patchAutomation(task.id,{step:polling.externalId?'collection_wait':'collection',collectionExternalId:polling.externalId,state:'waiting',enabled:true,error:'',tags:[],inFlight:null,waitingReason:reason,collectionPolling:polling},message||(changed?reason:''));
@@ -525,7 +574,23 @@ class BuyerEngine {
     }else if(a.step==='duplicate_check'){
       if(a.draftAttempt||a.draftId||a.result?.productId)throw new Error('该任务已有互拓提交记录，请先核对原回执');
       await this.next(task,a.marketplace?.url?'collection':'marketplace',bypassErpDuplicates(a),'旧查重步骤已跳过，继续整理到互拓待审核');
-    }else if(['collection','collection_wait'].includes(a.step)){
+    }else if(collectionSteps.has(a.step)){
+      if(taobaoGallery.isTaobaoGallery(a.collectionPolling)){
+        try{
+          value=await this.result(task,'从原淘宝商品读取主图、色图及详情图',()=>p.collectTaobaoGallery(task));
+          if(!value)return;
+          await this.next(task,'mapping',{collection:value,
+            collectionPolling:{...task.automation.collectionPolling,state:'ready',nextCheckAt:null,lastError:''}},
+          '淘宝图库已下载，按互拓完整资料整理当前商品');
+        }catch(error){
+          if(this.closed||this.signal?.aborted)return;
+          const message=error.message||'淘宝图库未能读取';
+          await this.attention(task,error.tag||'淘宝图库待补',message,{
+            collectionPolling:{...task.automation.collectionPolling,state:'browser_failed',lastError:String(message).slice(0,240)}
+          });
+        }
+        return;
+      }
       if(a.step==='collection'&&a.state!=='waiting')await this.workflow.patchAutomation(task.id,{state:'running'},'提交互拓淘宝采集任务');
       try{
         value=await(a.step==='collection_wait'&&p.pollCollection?p.pollCollection(task):p.collect(task));
@@ -534,6 +599,7 @@ class BuyerEngine {
         await this.next(task,'mapping',{collection:value,collectionPolling:{...task.automation.collectionPolling,state:'ready',nextCheckAt:null,lastCheckedAt:new Date().toISOString(),lastError:''}},'互拓采集资料已取得，继续整理上架资料');
       }catch(error){
         if(this.closed||this.signal?.aborted)throw error;
+        if(crawlerFailure(error)&&await this.startTaobaoGallery(task,error.message))return;
         await this.workflow.patchAutomation(task.id,{collectionPolling:{...task.automation.collectionPolling,state:'failed',nextCheckAt:null,lastError:String(error.message||error).slice(0,240)}});throw error;
       }
     }else if(a.step==='mapping'){
@@ -556,8 +622,10 @@ class BuyerEngine {
         return;
       }
       const direct=typeof p.prepareProduct==='function';
+      const completeGallery=a.collection?.origin==='taobao_browser';
+      const fieldStep=completeGallery?'按互拓完整资料核对字段':'按互拓类别和字典整理上架资料';
       await this.workflow.patchAutomation(task.id,{inFlight:{kind:'model',at:new Date().toISOString()}});
-      value=await this.result(task,'按互拓类别和字典整理上架资料',()=>p.map(task,{direct}));if(!value)return;
+      value=await this.result(task,fieldStep,()=>p.map(task,{direct}));if(!value)return;
       if(value.missing?.length){
         const remaining=value.missing.slice(0,3).join('、');
         const more=value.missing.length>3?'等 '+value.missing.length+' 项':'';

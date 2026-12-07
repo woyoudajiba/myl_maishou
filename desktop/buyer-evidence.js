@@ -105,7 +105,7 @@ function validateSupplierFacts(result,details){
 function buildPayload({mapping,facts,source,marketplace,collection,catalog,controls,settings,supplier,colors,supplierImages=[],colorAlignment,manualWarehouse,materialChoices={}}){
   const missing=[];const category=catalog.categories.find(row=>row.categoryName===mapping.productTypeName&&row.status===1);
   if(typeof facts.sizePic==='string'&&facts.sizePic.startsWith('local-size-crop:'))missing.push('尺码裁切尚未上传，请重试当前商品；不会使用原长图替代');
-  if(facts.articleNo&&!/^[A-Za-z0-9/]+$/.test(facts.articleNo))missing.push('当前互拓货号契约仅接受字母、数字和 /；原始中文货号已保留，需确认ERP支持后再提交');
+  if(collection.origin!=='taobao_browser'&&facts.articleNo&&!/^[A-Za-z0-9/]+$/.test(facts.articleNo))missing.push('当前互拓货号契约仅接受字母、数字和 /；原始中文货号已保留，需确认ERP支持后再提交');
   if(!category)missing.push('有效互拓类别');
   const normalized=dictionaryKey;
   const dict=(type,value,mode='label')=>{const matches=catalog.dictionaries.filter(row=>row.dictType===type&&(normalized(row.label)===normalized(value)||normalized(row.value)===normalized(value)));const values=[...new Set(matches.map(row=>String(row[mode]).trim()))];return values.length===1?values[0]:'';};

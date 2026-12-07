@@ -35,8 +35,14 @@ test('互拓采集独立步骤显示定时查询，30秒到期只回读，资料
   await dialog.locator('.buyer-collection-status .buyer-detail-resume').click();assert.equal(await dialog.isVisible(),true);assert.equal((await page.evaluate(()=>window.desktop.snapshot())).buyerAutomation.paused,false);
   await page.evaluate(()=>window.desktop.pauseBuyerAuto());await page.waitForFunction(()=>document.querySelector('.buyer-collection-status .buyer-detail-resume'));
   await check.click();await page.waitForFunction(()=>document.querySelector('.buyer-collection-status').textContent.includes('已检查 3 次'));assert.equal(await app.evaluate(()=>collectionFixture.queries),1);assert.equal((await page.evaluate(()=>window.desktop.snapshot())).buyerAutomation.paused,true);assert.equal(await dialog.isVisible(),true);
-  await app.evaluate(()=>{collectionFixture.failed=true;});await check.click();await page.waitForFunction(()=>document.querySelector('#buyerDetailNotice').textContent.includes('采集失败'));assert.match(await check.textContent(),/重试查询原记录/);assert.equal(await dialog.isVisible(),true);
-  await app.evaluate(()=>{collectionFixture.failed=false;});await check.click();await page.waitForFunction(()=>document.querySelector('.buyer-collection-status').textContent.includes('已检查 4 次'));assert.equal((await page.evaluate(()=>window.desktop.snapshot())).buyerAutomation.paused,true);
+  assert.equal(await dialog.getByRole('button',{name:'从淘宝补采完整资料',exact:true}).isVisible(),true);
+  await app.evaluate(()=>{collectionFixture.failed=true;});await check.click();
+  await dialog.getByRole('heading',{name:'从淘宝补采完整资料',exact:true}).waitFor({state:'visible'});
+  assert.match(await dialog.locator('.buyer-collection-status').textContent(),/ERP 标记采集失败/);
+  assert.equal(await dialog.getByRole('button',{name:'继续从淘宝补采',exact:true}).isEnabled(),true);
+  assert.equal(await dialog.isVisible(),true);
+  await app.evaluate(()=>{collectionFixture.failed=false;});await check.click();
+  assert.equal((await page.evaluate(()=>window.desktop.snapshot())).buyerAutomation.paused,true);
   const qa=path.join(root,'output/qa/erp-manual-query-2026-11-15');await fs.mkdir(qa,{recursive:true});await dialog.screenshot({path:path.join(qa,'collection-controls.png')});
   await app.evaluate(()=>{collectionFixture.ready=true;});await check.click();
   await page.waitForFunction(()=>window.desktop.buyerTaskDetail(document.querySelector('[data-buyer-task]').dataset.buyerTask).then(task=>task.automation.step==='mapping'));

@@ -1,9 +1,10 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {chromium}=require('playwright');
-const {scrapeBuyerPage}=require('../buyer-page');
+const {scrapeBuyerPage,collectTaobaoGallery,collectTaobaoColors}=require('../buyer-page');
 
 test('四平台颜色图片跟随SKU标签采集，不按图集位置猜颜色',{timeout:20000},async t=>{
  const browser=await chromium.launch({channel:'chromium',headless:true});t.after(()=>browser.close());const page=await browser.newPage();
+ await page.route('**/*', route => route.abort());
  const fixtures=[
   ['wsy','https://cs.wsy.com/item.htm?id=12345678','<div id="J_TSaleProp"><a><img src="https://imgcdn.wsy.com/blue.jpg">宝蓝色</a><a>黑色</a></div>'],
   ['qcc','https://www.17qcc.com/item/1234567.html','<div class="J_clr"><a title="宝蓝色"><img data-original="https://pics.17qcc.com/blue.jpg">蓝</a><a title="黑色">黑</a></div>'],
@@ -80,8 +81,163 @@ test('四个供应商页面按商品区域读取货号、供货信息、颜色�
 test('淘宝无JSON-LD与og:image时从商品轮播读取高清主图，排除缩略图、店铺图和推荐图',{timeout:15000},async t=>{
   const browser=await chromium.launch({channel:'chromium',headless:true});t.after(()=>browser.close());const page=await browser.newPage();
   const main='https://gw.alicdn.com/imgextra/O1CN01TucanoMain.jpg';
+  await page.route('**/*',route=>route.abort());
   await page.route('https://item.taobao.com/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:`<title>啄木鸟羽绒马甲男外穿</title><div id="ice-container"><div class="PicGallery-main"><img width="600" height="600" data-zoom-image="${main}" src="https://gw.alicdn.com/imgextra/O1CN01TucanoMain.jpg_80x80.jpg"></div><div class="PicGallery-thumbs"><img width="60" height="60" src="https://gw.alicdn.com/imgextra/O1CN01TucanoThumb.jpg_60x60.jpg"></div></div><div class="shop-logo"><img width="300" height="300" src="https://img.alicdn.com/tfs/TB1SellerLogo.jpg"></div><div class="recommend"><img width="600" height="600" src="https://gw.alicdn.com/imgextra/O1CN01recommend.jpg"></div>`}));
   await page.goto('https://item.taobao.com/item.htm?id=656532430996');
   const result=await page.evaluate(scrapeBuyerPage,{platform:'taobao'});
   assert.equal(result.title,'啄木鸟羽绒马甲男外穿');assert.deepEqual(result.images,[main]);assert.equal(result.quality.state,'complete');assert.equal(result.quality.missingFields.length,0);
+});
+
+test('淘宝完整图库保留主图、SKU色图和延迟出现的详情图，排除推荐图', { timeout: 18000 }, async t => {
+  const browser = await chromium.launch({ channel: 'chromium', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const cdn = 'https://img.alicdn.com/';
+  await page.route(cdn + '**', route => route.abort());
+  await page.route('https://detail.tmall.com/**', route => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: `<h1>商品</h1>
+      <div class="PicGallery"><img width="600" height="800" data-original="${cdn}main.jpg" src="${cdn}main.jpg_80x80.jpg"></div>
+      <section class="skuItem" data-prop-name="颜色分类">
+        <button data-value-name="藏青色"><img width="50" height="50" src="${cdn}navy.jpg"></button>
+        <button data-value-name="黑色"><img width="50" height="50" src="${cdn}black.jpg"></button>
+      </section>
+      <section class="skuItem" data-prop-name="尺码"><button data-value-name="S">S</button></section>
+      <div style="height:900px"></div>
+      <section id="description">
+        <img width="780" height="900" src="${cdn}placeholder.gif" id="lazy-detail">
+        <div class="recommend"><img width="780" height="900" src="${cdn}unrelated.jpg"></div>
+      </section>
+      <script>
+        const detail = document.querySelector('#lazy-detail');
+        new IntersectionObserver(([entry], observer) => {
+          if (!entry.isIntersecting) return;
+          observer.disconnect();
+          setTimeout(() => {
+            detail.dataset.src = '${cdn}detail-1.jpg';
+            const extra = document.createElement('img');
+            extra.width = 780; extra.height = 900;
+            extra.dataset.original = '${cdn}detail-2.jpg';
+            document.querySelector('#description').append(extra);
+          }, 350);
+        }).observe(detail);
+      </script>`
+  }));
+  await page.goto('https://detail.tmall.com/item.htm?id=12345678');
+  const result = await page.evaluate(collectTaobaoGallery);
+  assert.deepEqual(result.imageGroups, {
+    main: [cdn + 'main.jpg'],
+    colors: [cdn + 'navy.jpg', cdn + 'black.jpg'],
+    details: [cdn + 'detail-1.jpg', cdn + 'detail-2.jpg']
+  });
+  assert.deepEqual(result.colorOptions, [{ name: '藏青色', image: cdn + 'navy.jpg' }, { name: '黑色', image: cdn + 'black.jpg' }]);
+  assert.deepEqual(result.sizes, [], '未核实多色共同可选尺码时留给尺码待办');
+  assert.equal(result.quality.state, 'complete');
+  assert.deepEqual(result.quality.imageCoverage, {detailImages:2,placeholders:0,complete:true});
+  assert.equal(await page.evaluate(() => window.scrollY), 0);
+});
+
+test('淘宝未展开图文详情标签时先激活标签再采集详情图', { timeout: 18000 }, async t => {
+  const browser = await chromium.launch({ channel: 'chromium', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const cdn = 'https://img.alicdn.com/imgextra/';
+  await page.route('**/*', route => route.abort());
+  await page.route('https://item.taobao.com/**', route => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: `<title>测试商品</title>
+      <div class="PicGallery-main"><img width="600" height="600" src="${cdn}main.jpg"></div>
+      <button class="tabTitleItem--test" aria-selected="false">图文详情</button>
+      <div id="detail-panel" hidden></div>
+      <script>
+        document.querySelector('.tabTitleItem--test').addEventListener('click', event => {
+          event.currentTarget.classList.add('isActive--test');
+          event.currentTarget.setAttribute('aria-selected', 'true');
+          const panel = document.querySelector('#detail-panel');
+          panel.hidden = false;
+          panel.innerHTML = '<div data-tabindex="3" class="tabDetailItem--test"><div id="imageTextInfo-container"><div class="descV8-container">' +
+            Array.from({length:25}, (_, index) => '<img width="750" height="900" src="${cdn}detail-' + index + '.jpg">').join('') +
+            '</div></div></div>';
+        });
+      </script>`
+  }));
+  await page.goto('https://item.taobao.com/item.htm?id=12345678');
+  const result = await page.evaluate(collectTaobaoGallery);
+  assert.equal(result.quality.state, 'complete');
+  assert.equal(result.quality.imageCoverage.detailImages, 25);
+  assert.equal(result.imageGroups.details.length, 25);
+  assert.equal(await page.locator('.tabTitleItem--test').getAttribute('aria-selected'), 'true');
+});
+
+test('淘宝 CSS Module SKU 区读取真实颜色图和选项名称', { timeout: 18000 }, async t => {
+  const browser = await chromium.launch({ channel: 'chromium', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const cdn = 'https://img.alicdn.com/imgextra/';
+  await page.route('**/*', route => route.abort());
+  await page.route('https://item.taobao.com/**', route => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: `<title>猫人加绒弯刀裤</title>
+      <div class="PicGallery-main"><img width="600" height="600" src="${cdn}main.jpg"></div>
+      <div class="skuItem--test">
+        <div class="skuItemClipX--test">
+          <div class="labelWrap--test"><div class="labelWrapTitle--test"><span title="颜色">颜色</span></div></div>
+          <div class="skuValueWrap--test"><div class="contentWrap--test"><div class="content--test">
+            <div class="valueItem--test isSelected--test" data-vid="10084412085" data-disabled="false">
+              <div class="valueItemImgWrap--test"><img src="${cdn}paris-grey-fleece.jpg"></div>
+              <span title="巴黎灰加绒 加绒加绒冬款">巴黎灰加绒 加绒加绒冬款</span>
+            </div>
+            <div class="valueItem--test" data-vid="131835968" data-disabled="false">
+              <div class="valueItemImgWrap--test"><img src="${cdn}khaki-fleece.jpg"></div>
+              <span title="卡其加绒 加绒加绒冬款">卡其加绒 加绒加绒冬款</span>
+            </div>
+          </div></div></div>
+        </div>
+      </div>
+      <div class="skuItem--test">
+        <div class="skuItemClipX--test">
+          <div class="labelWrap--test"><div class="labelWrapTitle--test"><span title="尺码">尺码</span></div></div>
+          <div class="skuValueWrap--test"><div class="content--test">
+            ${['M','L','XL','2XL','3XL','4XL'].map((size,index)=>`<div class="valueItem--test" data-vid="${index}" data-disabled="false"><span title="${size}">${size}</span></div>`).join('')}
+          </div></div>
+        </div>
+      </div>
+      <div id="description"><img width="750" height="900" src="${cdn}detail-1.jpg"><img width="750" height="900" src="${cdn}detail-2.jpg"></div>`
+  }));
+  await page.goto('https://item.taobao.com/item.htm?id=1101947736826');
+  const result = await page.evaluate(collectTaobaoGallery);
+  assert.deepEqual(result.colorOptions, [
+    { name: '巴黎灰加绒 加绒加绒冬款', image: cdn + 'paris-grey-fleece.jpg' },
+    { name: '卡其加绒 加绒加绒冬款', image: cdn + 'khaki-fleece.jpg' }
+  ]);
+  assert.deepEqual(result.imageGroups.colors, [cdn + 'paris-grey-fleece.jpg', cdn + 'khaki-fleece.jpg']);
+  assert.deepEqual(result.sizes, [], '多色商品的下单尺码留给选中的 SKU 复核');
+  assert.equal(result.quality.state, 'complete');
+});
+
+test('淘宝颜色回补按SKU选项采集色图与当前选中颜色尺码', { timeout: 12000 }, async t => {
+  const browser = await chromium.launch({ channel: 'chromium', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const cdn = 'https://img.alicdn.com/imgextra/';
+  await page.route('**/*', route => route.abort());
+  await page.route('https://item.taobao.com/**', route => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: `<title>猫人加绒弯刀裤</title><div class="skuItem--test">
+      <div class="labelWrapTitle--test"><span title="颜色">颜色</span></div><div class="content--test">
+        <div class="valueItem--test isSelected--test"><img src="${cdn}paris-grey.jpg"><span title="巴黎灰加绒">巴黎灰加绒</span></div>
+        <div class="valueItem--test"><img src="${cdn}khaki.jpg"><span title="卡其加绒">卡其加绒</span></div>
+      </div></div><div class="skuItem--test">
+      <div class="labelWrapTitle--test"><span title="尺码">尺码</span></div><div class="content--test">
+        ${['M','L','XL','2XL','3XL','4XL'].map(size=>`<div class="valueItem--test"><span title="${size}">${size}</span></div>`).join('')}
+      </div></div>`
+  }));
+  await page.goto('https://item.taobao.com/item.htm?id=12345678');
+  const result = await page.evaluate(collectTaobaoColors, '12345678');
+  assert.deepEqual(result.colors, ['巴黎灰加绒', '卡其加绒']);
+  assert.deepEqual(result.selectedColors, ['巴黎灰加绒']);
+  assert.deepEqual(result.sizes, ['M','L','XL','2XL','3XL','4XL']);
+  assert.deepEqual(result.imageGroups.colors, [cdn+'paris-grey.jpg',cdn+'khaki.jpg']);
+  assert.equal(result.quality.state,'complete');
+  assert.equal((await page.evaluate(collectTaobaoColors,'12345679')).error,'淘宝页面已切换，未读取原商品颜色SKU');
 });

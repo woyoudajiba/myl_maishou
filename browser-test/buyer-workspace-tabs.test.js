@@ -16,5 +16,10 @@ test('买手顶部子页切换保留输入、表格精简、网页入口固定�
   await page.screenshot({path:path.join(qa,'desktop-compact-table.png')});await page.locator('[data-buyer-tab=import]').click();assert.equal(await page.locator('.buyer-manual-entry').isVisible(),true);assert.equal(await field.inputValue(),'切换保留的未保存标题');
   await page.locator('[data-buyer-tab=table]').focus();await page.keyboard.press('ArrowRight');assert.equal(await page.locator('[data-buyer-tab=progress]').getAttribute('aria-selected'),'true');
   await page.locator('.buyer-auto-detail').click();await page.locator('#buyerAutoDetailDialog').waitFor({state:'visible'});assert.match(await page.locator('#buyerAutoDetailTitle').textContent(),/半拉链针织衫/);await page.locator('#buyerAutoDetailClose').click();
-  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(800,760));assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.screenshot({path:path.join(qa,'desktop-tabs-800.png')});assert.deepEqual(errors,[]);
+  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setSize(800,760));assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  const topbar=page.locator('.topbar');assert.equal(await topbar.evaluate(node=>getComputedStyle(node).position),'sticky');assert.equal(await topbar.evaluate(node=>getComputedStyle(node).getPropertyValue('-webkit-app-region')),'drag');assert.equal(await page.locator('#serviceState').isVisible(),true);
+  await page.evaluate(()=>window.scrollTo(0,document.documentElement.scrollHeight));
+  const pinnedTopbar=await topbar.evaluate(node=>({top:node.getBoundingClientRect().top,scrollY:window.scrollY,visible:node.getBoundingClientRect().height>0&&getComputedStyle(node).visibility==='visible'}));
+  assert.ok(pinnedTopbar.scrollY>0,'the test page should be scrolled');assert.ok(Math.abs(pinnedTopbar.top)<1,'the drag bar should stay at the window top');assert.equal(pinnedTopbar.visible,true);
+  await page.screenshot({path:path.join(qa,'desktop-tabs-800.png')});assert.deepEqual(errors,[]);
 });

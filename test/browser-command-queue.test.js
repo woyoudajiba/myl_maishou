@@ -33,3 +33,15 @@ test('并发提交抖音任务时原子限量，不超过十项等待中的浏�
  assert.equal(results.filter(item=>item.status==='rejected').length,5);
  assert.equal(bridge.snapshot().browserCommands.filter(item=>['queued','claimed'].includes(item.status)).length,10);
 });
+
+test('互拓资料阶段的淘宝颜色补读只由声明支持淘宝补采的配对扩展领取',async t=>{
+ const dataDir=await fs.mkdtemp(path.join(os.tmpdir(),'product-taobao-color-command-'));let bridge;
+ t.after(async()=>{await bridge?.close();await fs.rm(dataDir,{recursive:true,force:true});});
+ const extensionVersion=require('../manifest.json').version,taskId=require('node:crypto').randomUUID();
+ bridge=createDesktopBridge({dataDir,port:0,expectedExtensionVersion:extensionVersion,validateBuyerCommand:async()=>{},processJob:async()=>{}});
+ const local=await bridge.start(),command=await bridge.enqueueBuyerBrowser({kind:'buyer-source',buyerTaskId:taskId,slot:'taobao-color-refresh',platform:'taobao',detailUrl:'https://item.taobao.com/item.htm?id=12345678'});
+ const endpoint=`http://127.0.0.1:${local.port}/v1/browser-commands/next`,headers={'X-Desktop-Token':local.token,'X-PC-Extension-Version':extensionVersion,'X-PC-Buyer-Protocol':'1'};
+ const unsupported=await fetch(endpoint,{headers});assert.equal((await unsupported.json()).command,null,'旧扩展不应领取颜色图回补命令');
+ const supported=await fetch(endpoint,{headers:{...headers,'X-PC-Taobao-Gallery':'1'}}),claim=(await supported.json()).command;
+ assert.equal(claim.id,command.id);assert.equal(claim.slot,'taobao-color-refresh');assert.equal(claim.status,'claimed');
+});

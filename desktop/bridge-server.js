@@ -92,13 +92,13 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
   let running = false, pendingAdmissions = 0;
   let taobaoPaused = false;
   let lastBrowserSeen='';
-  let browserVersion='',buyerProtocol='';
+  let browserVersion='',buyerProtocol='',taobaoGallerySupported=false;
   const versionParts=value=>{
     const match=/^(\d+)\.(\d+)\.(\d+)(?:-v|\.)(\d+)$/.exec(value||'');
     return match?match.slice(1).map(Number):null;
   };
   const browserClient=()=>{
-    const info={version:browserVersion,expectedVersion:expectedExtensionVersion,protocol:buyerProtocol};
+    const info={version:browserVersion,expectedVersion:expectedExtensionVersion,protocol:buyerProtocol,taobaoGallery:taobaoGallerySupported};
     if(!lastBrowserSeen||Date.now()-Date.parse(lastBrowserSeen)>=90000)return{...info,state:'disconnected',title:'浏览器插件尚未连接',message:'请在浏览器打开找商品插件工作台，启用桌面端连接。若刚更新客户端，请先更新插件文件，再在浏览器扩展管理页点击重新加载。'};
     const actual=versionParts(browserVersion),expected=versionParts(expectedExtensionVersion);
     let older=false;
@@ -112,6 +112,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
     const reported=String(request.headers['x-pc-extension-version']||'');
     browserVersion=versionParts(reported)?reported:'';
     buyerProtocol=request.headers['x-pc-buyer-protocol']==='1'?'1':'';
+    taobaoGallerySupported=request.headers['x-pc-taobao-gallery']==='1';
   };
   let closed = false;
   let saveQueue = Promise.resolve();
@@ -328,7 +329,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
   }
 
   function send(response, status, value) {
-    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'content-type,x-desktop-token,x-pc-extension-version,x-pc-buyer-protocol', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Access-Control-Allow-Private-Network': 'true', 'Cache-Control': 'no-store' });
+    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'content-type,x-desktop-token,x-pc-extension-version,x-pc-buyer-protocol,x-pc-taobao-gallery', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Access-Control-Allow-Private-Network': 'true', 'Cache-Control': 'no-store' });
     response.end(value == null ? '' : JSON.stringify(value));
   }
   const authorized = request => {
@@ -404,6 +405,7 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
       recordBrowser(request);
       const now = Date.now();
       const ready=!expectedExtensionVersion||browserClient().state==='ready';
+      const supportsGallery = request.headers['x-pc-taobao-gallery']==='1';
       if (ready && url.searchParams.get('inspection') === '1') {
         inspectionSeenAt = now;
         const inspection = [...browserInspections.values()].find(entry => !entry.claimed);
@@ -414,9 +416,12 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
       }
       let command,changed=false;
       for(const item of browserCommands.values()){
-        if(!(ready||!['buyer-source','buyer-supplier-search'].includes(item.kind))||taobaoPaused&&item.kind==='taobao-image-search'||!(item.status==='queued'||item.status==='claimed'&&now-Date.parse(item.claimedAt)>120000))continue;
+        if(['taobao-gallery','taobao-color-refresh'].includes(item.slot)&&!supportsGallery)continue;
+        const canClaim = () => item.status==='queued'||item.status==='claimed'&&now-Date.parse(item.claimedAt)>120000;
+        if(!(ready||!['buyer-source','buyer-supplier-search'].includes(item.kind))||taobaoPaused&&item.kind==='taobao-image-search'||!canClaim())continue;
         try{if(item.kind==='product-details')review.assertSupplierCollection(jobs.get(item.jobId)?.items?.[item.itemIndex]);if(item.kind==='buyer-source')await validateBuyerCommand(publicCommand(item));}
         catch(error){item.status='failed';item.error=String(error.message||error).slice(0,240);item.completedAt=new Date(now).toISOString();changed=true;continue;}
+        if(!canClaim())continue;
         command=item;break;
       }
       if(changed)await saveBrowserCommands();
@@ -603,7 +608,11 @@ function createDesktopBridge({ port = 43821, host = '127.0.0.1', dataDir, token:
     async enqueueBuyerBrowser(input){
       const supplierRevision=Number.isSafeInteger(input.supplierRevision)&&input.supplierRevision>=0?input.supplierRevision:0;
       const gallerySlot=typeof input.slot==='string'&&/^gallery:\d{1,3}:[a-f0-9]{10}$/.test(input.slot);
-      if(!['buyer-source','buyer-supplier-search'].includes(input.kind)||!/^[\da-f-]{36}$/i.test(input.buyerTaskId||'')||!(['source','supplier','search'].includes(input.slot)||gallerySlot)||gallerySlot&&input.kind!=='buyer-source')throw new Error('自动买手浏览器命令无效');
+      const taobaoGallery=input.slot==='taobao-gallery';
+      const taobaoColorRefresh=input.slot==='taobao-color-refresh';
+      if(!['buyer-source','buyer-supplier-search'].includes(input.kind)||!/^[\da-f-]{36}$/i.test(input.buyerTaskId||'')
+        ||!(['source','supplier','search'].includes(input.slot)||gallerySlot||taobaoGallery||taobaoColorRefresh)
+        ||(gallerySlot||taobaoGallery||taobaoColorRefresh)&&input.kind!=='buyer-source'||(taobaoGallery||taobaoColorRefresh)&&input.platform!=='taobao')throw new Error('自动买手浏览器命令无效');
       if(input.kind==='buyer-source'){
         const url=new URL(input.detailUrl),domains={taobao:['taobao.com','tmall.com'],douyin:['douyin.com','jinritemai.com'],wsy:['wsy.com'],zwd:['17zwd.com'],qcc:['17qcc.com'],e3hui:['e3hui.com','e3hui.cn']}[input.platform]||[];
         if(url.protocol!=='https:'||url.username||url.password||url.port||!domains.some(domain=>url.hostname===domain||url.hostname.endsWith('.'+domain)))throw new Error('自动买手商品链接不属于对应平台');

@@ -26,11 +26,21 @@ async function validatePublicImageUrl(value) {
   if (!addresses.length || addresses.some(record => isPrivateAddress(record.address))) throw new Error('拒绝访问本机或局域网图片地址');
   return url;
 }
-async function download(url, signal, transport) {
+function taobaoImageUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.href.includes(',')
+      || !/(^|\.)(alicdn\.com|taobaocdn\.com|tbcdn\.cn)$/i.test(url.hostname)) return '';
+    url.hash = '';
+    return url.href;
+  } catch { return ''; }
+}
+async function download(url, signal, transport, allowed = () => true) {
   let current = await validatePublicImageUrl(url);
   const timed = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(15000)]);
   let response;
   for (let redirects = 0; redirects <= 4; redirects++) {
+    if (!allowed(current.href)) throw new Error('淘宝商品图片跳转到未接入的域名');
     response = await transport(current, { redirect: 'manual', headers: { Accept: 'image/*' }, signal: timed });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const target = response.headers.get('location');
@@ -98,9 +108,29 @@ async function downloadCropSource(url,signal,{transport=(...args)=>fetch(...args
   }catch(error){if(signal?.aborted)throw error;last=error;}
   throw last||Error('原始图片读取失败');
 }
+async function downloadTaobaoImage(url, signal, { transport = (...args) => fetch(...args) } = {}) {
+  if (!taobaoImageUrl(url)) throw new Error('淘宝商品图片地址无效');
+  let failure;
+  for (const source of policy.sources(url)) {
+    try {
+      const { buffer } = await download(source, signal, transport, taobaoImageUrl);
+      const image = sharp(buffer, { limitInputPixels: 100000000 }).rotate().flatten({ background: '#ffffff' })
+        .resize({ width: 5000, height: 20000, fit: 'inside', withoutEnlargement: true });
+      const full = await image.clone().jpeg({ quality: 92 }).toBuffer();
+      if (full.length <= 5 * 1024 * 1024) return full;
+      const compressed = await image.jpeg({ quality: 76 }).toBuffer();
+      if (compressed.length > 5 * 1024 * 1024) throw new Error('商品图片压缩后仍超过互拓的 5 MB 限制');
+      return compressed;
+    } catch (error) {
+      signal?.throwIfAborted();
+      failure = error;
+    }
+  }
+  throw failure || new Error('未取得淘宝商品图片');
+}
 async function validateQuery(dataUrl) {
   const metadata = await dimensions(Buffer.from(String(dataUrl).split(',')[1] || '', 'base64'));
   const reason = policy.qualityError(metadata.width, metadata.height);
   if (reason) throw new Error(`原图${reason}`);
 }
-module.exports = { downloadCandidate, downloadImagePreview,downloadCropSource, validateQuery, validatePublicImageUrl };
+module.exports = { downloadCandidate, downloadImagePreview,downloadCropSource, downloadTaobaoImage, taobaoImageUrl, validateQuery, validatePublicImageUrl };

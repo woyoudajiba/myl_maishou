@@ -223,7 +223,7 @@ window.MappingExceptionsUI=(()=>{
      ?`已选${firstColor.side==='suppliers'?'供应商':'淘宝'}「${firstColor.row.name}」，请点${firstColor.side==='suppliers'?'淘宝':'供应商'}对应的颜色。`
      :'先点一侧色名，再点另一侧的同色名称。供应商缺色图时可从图库选图。';
    const gallery=(c.supplierGallery||[]).map((image,index)=>`<figure><img src="${esc(image)}" alt="供应商商品图 ${index+1}" loading="lazy" referrerpolicy="no-referrer"><figcaption>商品图 ${index+1}</figcaption></figure>`).join('');
-   section.innerHTML=`<div class="section-heading"><div><h4>供应商与淘宝颜色对照</h4></div><div class="buyer-task-actions"><button type="button" class="secondary mapping-analyze">重新用AI匹配</button><button type="button" class="secondary mapping-refresh-colors">补读淘宝颜色图片</button>${edits.size||data.manualColors?'<button type="button" class="secondary mapping-use-ai">改用最新AI建议</button>':''}</div></div>
+   section.innerHTML=`<div class="section-heading"><div><h4>供应商与淘宝颜色对照</h4></div><div class="buyer-task-actions"><button type="button" class="secondary mapping-analyze">重新用AI匹配</button><button type="button" class="secondary mapping-refresh-colors">补读淘宝颜色图片</button>${data.browserColorRefresh?'<button type="button" class="secondary mapping-refresh-browser-colors">从原淘宝链接读取色图</button>':''}${edits.size||data.manualColors?'<button type="button" class="secondary mapping-use-ai">改用最新AI建议</button>':''}</div></div>
      <p class="mapping-color-status" role="status">${esc([data.refreshMessage,notice,status].filter(Boolean).join(' '))}</p>
      <div class="mapping-color-instruction ${firstColor?'mapping-color-instruction-active':''}"><span role="status">${esc(picked)}</span>${firstColor?'<button type="button" class="secondary mapping-cancel-pick">取消选择</button>':''}</div>
      <div class="mapping-color-sources"><section><h5>供应商颜色（${c.suppliers.length}）</h5><div class="mapping-supplier-colors">${c.suppliers.map(row=>sourceCard(row,'suppliers')).join('')||'<p>未取得供应商颜色</p>'}</div>${gallery?`<details class="mapping-supplier-gallery" ${galleryOpen?'open':''}><summary>供应商已采集图片</summary><div class="mapping-supplier-colors">${gallery}</div></details>`:''}</section>
@@ -234,6 +234,48 @@ window.MappingExceptionsUI=(()=>{
    refreshButton.disabled=working||analyzing;
    analyzeButton.onclick=()=>analyze({retry:true});
    refreshButton.onclick=()=>analyze({refresh:true});
+   const browserRefreshButton=section.querySelector('.mapping-refresh-browser-colors');
+   if(browserRefreshButton){
+     browserRefreshButton.disabled=working||analyzing||data.browserColorRefresh?.state==='waiting';
+     browserRefreshButton.textContent=data.browserColorRefresh?.state==='waiting'?'正在等待浏览器补读…':data.browserColorRefresh?.state==='ready'?'整理已读取的淘宝色图':data.browserColorRefresh?.state==='failed'?'重试淘宝颜色图读取':'从原淘宝链接读取色图';
+    browserRefreshButton.onclick=()=>perform(async()=>{
+      if(data.browserColorRefresh?.state==='ready'){
+       const updated=await window.desktop.analyzeMappingColors(task.id,{signature:data.signature,browserRefreshCheck:true});
+       receive(updated,data,null);message(updated.refreshMessage||'颜色图片已补入，请核对配对。');await onSaved();return;
+      }
+      if(data.browserColorRefresh?.state==='failed')message(data.browserColorRefresh.error||'上次颜色图采集失败，正在重新安排。',true);
+      const saved=await save(true);if(!saved?.saved)return;
+      const result=await window.desktop.refreshTaobaoColorImages(task.id,{signature:data.signature});
+      await onSaved();
+      if(result?.colorRefreshState==='complete'){
+       receive(result,data,null);message(result.refreshMessage||'淘宝颜色图片已补入，请核对配对。');return;
+      }
+      if(!result?.queued){
+       if(result?.colorRefreshState==='ready'){
+        const updated=await window.desktop.analyzeMappingColors(task.id,{signature:result.signature||data.signature,browserRefreshCheck:true});
+        receive(updated,data,null);message(updated.refreshMessage||'淘宝颜色图已补入，请核对配对。');await onSaved();return;
+       }
+       message(result?.refreshMessage||'淘宝颜色图片已准备整理。');return;
+      }
+      message('已安排补读淘宝SKU颜色图，保持配对浏览器在线…');
+      for(let attempt=0;attempt<150&&host.isConnected;attempt++){
+       if(attempt)await new Promise(resolve=>setTimeout(resolve,1000));
+       const snapshot=await window.desktop.snapshot(),refreshState=snapshot.buyerTasks?.find(row=>row.id===task.id)?.taobaoColorRefresh;
+       if(refreshState?.state==='waiting'||!refreshState)continue;
+       if(refreshState.state==='failed'){
+        const before=data,updated=await window.desktop.mappingExceptions(task.id);receive(updated,before,null);
+        message(refreshState.error||'淘宝颜色图补读失败，请检查商品页面后重试。',true);await onSaved();return;
+       }
+       if(refreshState.state==='ready'){
+        const analyzed=await window.desktop.analyzeMappingColors(task.id,{signature:data.signature,browserRefreshCheck:true});
+        receive(analyzed,data,null);message(analyzed.refreshMessage||'淘宝颜色图已补入，请核对配对。');await onSaved();return;
+       }
+       const before=data,updated=await window.desktop.mappingExceptions(task.id);receive(updated,before,null);
+       message('浏览器颜色图读取已结束，请检查待办提示。',true);await onSaved();return;
+      }
+      message('淘宝页面还未返回颜色图，请确认配对浏览器在线后重试。',true);
+    });
+   }
    const useAI=section.querySelector('.mapping-use-ai');
    if(useAI){useAI.disabled=analyzing;useAI.onclick=()=>{edits.clear();referenceImages.clear();firstColor=null;useSuggestions=true;notice='已采用最新AI建议，请核对。';editColors();};}
    const cancel=section.querySelector('.mapping-cancel-pick');
@@ -379,7 +421,7 @@ window.MappingExceptionsUI=(()=>{
    const before=data,result=await window.desktop.mappingExceptions(task.id,options);
    if(host.isConnected)receive(result,before,draft());
   }
-  async function save(){
+   async function save(forcePartial=false){
    showMissing=true;
    const issues=validate();
    const value=draft(), selected=value.colorPairs;
@@ -393,7 +435,7 @@ window.MappingExceptionsUI=(()=>{
    const imageWarning=unread.size?[...unread].join('、')+'的色图尚未加载成功，请重试加载或重新配对。':'';
    const ready=!issues.length&&!data.optionsMessage;
    host.querySelector('.mapping-retry-images').hidden=!unread.size;
-   if(ready&&imageWarning){
+    if(ready&&imageWarning&&!forcePartial){
     message('当前商品等待核对色图。'+imageWarning,true);
     return;
    }
@@ -404,7 +446,7 @@ window.MappingExceptionsUI=(()=>{
     attributes:submitted('.mapping-dynamic',value.attributes),fields:submitted('.mapping-basic',value.fields),
     verifiedMarketplaceSizes:value.verifiedMarketplaceSizes,
     ...(!imageWarning&&(selected.length||edits.size||useSuggestions)?{colorPairs:selected,colorsConfirmed:true}:{}),
-    continueWhenReady:ready
+     continueWhenReady:ready&&!forcePartial
    });
    if(!host.isConnected)return;
    if(!result?.saved){message(result?.message||'当前资料待重新核对后保存。',true);return;}
@@ -436,6 +478,7 @@ window.MappingExceptionsUI=(()=>{
     });
     host.querySelector('form > .buyer-task-actions').append(retry);
    }
+    return result;
   }
   function retainColorEdits(){
    let dropped=0;

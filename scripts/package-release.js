@@ -108,6 +108,7 @@ async function main() {
   const stagedDesktop = path.join(appStage, 'desktop');
   fs.mkdirSync(stagedDesktop, { recursive: true });
   fs.writeFileSync(path.join(appStage, '.codex-release-stage'), releaseMarker, 'utf8');
+  copyFile('desktop/taobao-gallery.js', appStage);
   copyFile('maishou-service/agent-memory-contract.js', appStage);
   for (const file of ['desktop/buyer-memory.js', 'desktop/buyer-memory-renderer.js']) copyFile(file, appStage);
   for (const file of ['main.js', 'updates.js', 'updates-renderer.js', 'douyin.js', 'douyin-renderer.js', 'buyer-renderer.js','buyer-auto-renderer.js','buyer-draft-view.js','buyer-drafts-renderer.js','buyer-import.js','buyer-engine.js','buyer-agent.js','buyer-agent-tools.js','buyer-agent-connection.js','buyer-mcp.cjs','buyer-settings.js','online-table-client.js','online-task-binding.js','buyer-providers.js','buyer-review.js','mapping-exceptions.js','mapping-exceptions-renderer.js','size-crop.js','size-crop-renderer.js','supplier-search.js','supplier-change.js','supplier-refresh.js','form-drafts.js','buyer-duplicate.js','product-code.js','buyer-evidence.js','buyer-mapping.js','size-order.js','sku-intersection.js','model-fallback.js','buyer-files.js','buyer-preview.js','model-retry.js', 'extension.js', 'help-renderer.js', 'accounts.js', 'platform-accounts.js', 'buyer-workflow.js', 'buyer-source.js', 'pairing.js', 'models.js', 'images.js', 'comparison.js', 'bridge-server.js', 'preload.js', 'renderer.js', 'review-product-nav.js', 'index.html', 'style.css']) {

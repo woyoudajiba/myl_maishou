@@ -105,11 +105,19 @@ export class ErpClient {
   permissions(signal) { return this.request('/system/auth/get-permission-info',{signal}); }
   dictionaries(signal) { return this.request('/system/dict-data/list-all-simple',{signal}); }
   categories(signal) { return this.request('/erp/category/list',{signal}); }
-  async uploadSizeImage(bytes,name='size-chart.png',signal){
-    if(!(bytes instanceof Uint8Array)||!bytes.length||bytes.length>8*1024*1024)throw new ErpError('尺码裁切图片无效或超过8MB');
-    const form=new FormData();form.append('file',new Blob([bytes],{type:'image/png'}),name);form.append('path','buyer/size-crops');
+  async #uploadImage(bytes, name, type, fields, maxBytes, signal) {
+    if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > maxBytes) throw new ErpError('图片无效或超过互拓允许的大小');
+    const form=new FormData();
+    form.append('file',new Blob([bytes],{type}),name);
+    for (const [key,value] of Object.entries(fields)) form.append(key,value);
     const result=await this.request('/infra/file/upload',{method:'POST',body:form,signal}),value=typeof result==='string'?result:result?.url;
-    try{const url=new URL(value);if(!['https:','http:'].includes(url.protocol)||url.username||url.password||url.hash)throw Error();return url.href;}catch{throw new ErpError('尺码图上传未返回有效图片地址，未继续提交商品');}
+    try{const url=new URL(value);if(!['https:','http:'].includes(url.protocol)||url.username||url.password||url.hash||url.href.includes(','))throw Error();return url.href;}catch{throw new ErpError('互拓上传未返回有效图片地址，商品资料尚未提交');}
+  }
+  uploadSizeImage(bytes,name='size-chart.png',signal){
+    return this.#uploadImage(bytes,name,'image/png',{path:'buyer/size-crops'},8*1024*1024,signal);
+  }
+  uploadProductImage(bytes, name, signal) {
+    return this.#uploadImage(bytes,name,'image/jpeg',{directory:'pool'},5*1024*1024,signal);
   }
   suppliers(name,signal) { if(!name?.trim())return Promise.resolve([]);return this.request(`/erp/supplier-infos/sample-list?name=${encodeURIComponent(name)}`,{signal}); }
   supplierDirectory(signal) { return this.request('/erp/supplier-infos/getSupplier',{signal}); }
@@ -146,12 +154,13 @@ export class ErpClient {
         throw error;
       }
       if(error.ambiguous){await checkpoint(id,{state:'unknown'});return{state:'waiting',externalId:id,reason:'采集提交回执暂未确认，稍后查询原商品记录',uncertain:true};}
+      if(error.code===400)throw new ErpError('互拓拒绝登记本次采集，原商品链接已保留',{status:error.status,code:'ERP_COLLECTION_REJECTED'});
       throw error;
     }
+    if(typeof accepted?.err_url==='string'&&accepted.err_url.trim())throw new ErpError('ERP 未接受本次采集，请在互拓平台商品爬虫中检查该链接',{code:'ERP_COLLECTION_REJECTED'});
     if(!accepted||!Object.hasOwn(accepted,'some_num')){
       await checkpoint(id,{state:'unknown'});return{state:'waiting',externalId:id,reason:'采集提交回执暂未确认，稍后查询原商品记录',uncertain:true};
     }
-    if(typeof accepted.err_url==='string'&&accepted.err_url.trim())throw new ErpError('ERP 未接受本次采集，请在互拓平台商品爬虫中检查该链接',{code:'ERP_COLLECTION_REJECTED'});
     await checkpoint(id,{state:'waiting'});
     return{state:'waiting',externalId:id,reason:'已提交互拓采集，等待商品标题与图片资料'};
   }

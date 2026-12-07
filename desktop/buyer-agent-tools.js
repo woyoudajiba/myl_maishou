@@ -101,8 +101,8 @@ module.exports = Object.freeze({
   buyer_select_erp_category: tool('选择互拓商品类别', '使用 buyer_mapping_form 返回的类别名称或唯一编码。按商品资料选择，依据不足时请用户确认。保存后重新读取待补项以取得对应的类别属性。', {
     taskId, revision, categorySignature:revision, category:text(120).min(1)
   }, false),
-  buyer_refresh_colors: tool('补读淘宝色图或重新匹配', '补读原淘宝采集记录并对比色图，或只对已有色图重做匹配。', {
-    taskId, revision, mode: z.enum(['refresh', 'match'])
+  buyer_refresh_colors: tool('补读淘宝色图或重新匹配', '可从同一淘宝原商品链接补读颜色SKU图片、补读互拓原采集记录，或对已有色图重做匹配。原淘宝颜色回补返回 waiting 后，稍后以 browser_check 读取结果。', {
+    taskId, revision, mode: z.enum(['refresh', 'match', 'browser', 'browser_check'])
   }, false),
   buyer_save_mapping: tool('保存互拓待补资料', '可分批保存有依据的字段，查看结果中的 missing。改颜色时先展示双方色图并请用户确认，省略 colorPairs 会保留原确认结果。资料齐全默认继续当前商品。', {
     taskId, revision, confirmed:confirmed.optional().describe('调整颜色配对时，用户已看图确认'), signature: revision, categoryName:text(120).optional(),

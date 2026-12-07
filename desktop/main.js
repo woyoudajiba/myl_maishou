@@ -46,6 +46,7 @@ const { Extension } = require('./extension');
 const { DouyinDownloads, createBrowserParser } = require('./douyin');
 const review = require('../review');
 const { syncBuyerFolder } = require('./buyer-files');
+const { gallerySlot, colorRefreshSlot, galleryCommandMatches } = require('./taobao-gallery');
 const { supplierImagePreviews, buyerTaskComparisonPreview, queueBuyerCandidateGallery, candidateGallery, supplierCandidateEvidence, fullComparisonImage } = require('./buyer-preview');
 
 // Honor Electron's standard profile switch before restoring any account or job.
@@ -65,6 +66,15 @@ let accessAllowed = false, startupError = '', lastValidated = 0;
 let mutations = Promise.resolve();
 const serial = action => { const result = mutations.then(action); mutations = result.catch(() => {}); return result; };
 const authenticated = () => accessAllowed && accounts?.authenticated();
+function taobaoColorRefreshTaskState(taskId){
+  const automation=buyerWorkflow?.task(taskId)?.automation,saved=automation?.checkpoints?.[colorRefreshSlot];
+  if(!saved?.commandId)return null;
+  if(saved.result)return{state:'ready'};
+  if(saved.error)return{state:'failed',error:saved.error};
+  const command=bridge?.snapshot().browserCommands.find(row=>row.id===saved.commandId);
+  if(['queued','claimed'].includes(command?.status))return{state:'waiting'};
+  return{state:'failed',error:command?.error||'淘宝颜色图采集回执中断，请重新补读。'};
+}
 const activeModelConfig = (id) => {
   const config = models?.config(id);
   if (config?.managed && accounts?.session?.token) config.authToken = accounts.session.token;
@@ -196,6 +206,7 @@ async function activateProfile() {
     onBuyerBrowserResult:(command,result,error)=>buyerProviders.onBrowserResult(command,result,error),processJob: compareJob,
     validateBuyerCommand:command=>{
       if(['buyer-source','buyer-supplier-search'].includes(command.kind)){const task=buyerWorkflow.task(command.buyerTaskId);if(!task||(command.supplierRevision||0)!==(task.automation?.supplierChangeRevision||0))throw new Error('供应商已更换，停止原流程采集命令');}
+      if([gallerySlot,colorRefreshSlot].includes(command.slot)&&!galleryCommandMatches(buyerWorkflow.task(command.buyerTaskId),command))throw new Error('确认的淘宝套图链接已变化，停止原补采命令');
       if(command.kind!=='buyer-source'||!['wsy','zwd','qcc','e3hui'].includes(command.platform)||command.slot==='source')return;
       const task=buyerWorkflow.task(command.buyerTaskId);if(!task)throw new Error('买手任务不存在，不能采集供应商');
       if(command.slot==='supplier'){const supplier=task.automation?.supplier;if(supplier?.detailUrl!==command.detailUrl)throw new Error('供应商已变更，停止原采集命令');assertCandidateAllowed(supplier,task);const live=buyerReviews?.context(task)?.job.items.find(row=>row.platform===supplier.platform&&row.detailUrl===supplier.detailUrl&&row.imageUrl===supplier.imageUrl)||supplier;if(!review.canCollectSelectedSupplier(task,live))review.assertSupplierCollection(live);return;}
@@ -259,10 +270,11 @@ function snapshot() {
     douyin: loggedIn ? douyin?.snapshot() : null,
     ...bridgeState,
     catalog: loggedIn ? models.list() : { activeId: '', models: [] },
-    platformAccounts: loggedIn ? platformAccounts.list() : [], buyerTasks: loggedIn ? buyerWorkflow.snapshot(buyerWorkflow.state.tasks.map(task=>buyerReviews?.view(task)||task)).map(task=>({...task,supplierChange:buyerEngine?.supplierChangeInfo(task.id)})) : [],buyerAutomation:loggedIn?buyerEngine?.snapshot():null,buyerSettings:loggedIn?buyerSettings?.snapshot():null,onlineTable:loggedIn&&onlineTableSync?{table:onlineTableSync.snapshot,serviceAvailable:true}:null };
+    platformAccounts: loggedIn ? platformAccounts.list() : [], buyerTasks: loggedIn ? buyerWorkflow.snapshot(buyerWorkflow.state.tasks.map(task=>buyerReviews?.view(task)||task)).map(task=>({...task,supplierChange:buyerEngine?.supplierChangeInfo(task.id),taobaoColorRefresh:taobaoColorRefreshTaskState(task.id)})) : [],buyerAutomation:loggedIn?buyerEngine?.snapshot():null,buyerSettings:loggedIn?buyerSettings?.snapshot():null,onlineTable:loggedIn&&onlineTableSync?{table:onlineTableSync.snapshot,serviceAvailable:true}:null };
 }
 function createWindow() {
   windowRef = new BrowserWindow({ title: '找商品工作台', icon: path.join(__dirname, 'assets/app-icon.png'), autoHideMenuBar: true,
+    titleBarStyle: 'hidden', titleBarOverlay: { color: '#00000000', symbolColor: '#334155', height: 42 }, backgroundColor: '#f4f6fb',
     width: 1160, height: 820, minWidth: 800, minHeight: 620,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true } });
   windowRef.loadFile(path.join(__dirname, 'index.html'));
@@ -501,6 +513,13 @@ async function editBuyerMapping(id,action){
 function analyzeBuyerColors(id,input){
   return editBuyerMapping(id,(task,providers)=>providers.analyzeMappingColors(task,input));
 }
+async function refreshBuyerTaobaoColorImages(id,input){
+  const result=await editBuyerMapping(id,(task,providers)=>providers.analyzeMappingColors(task,{...input,browserRefresh:true}));
+  return {queued:result?.colorRefreshState==='waiting',taskId:id,...result};
+}
+async function checkBuyerTaobaoColorImages(id,input){
+  return editBuyerMapping(id,(task,providers)=>providers.analyzeMappingColors(task,{...input,browserRefreshCheck:true}));
+}
 function selectBuyerMappingCategory(id,input,actor=accounts.session.user.displayName||accounts.session.user.username){
   return editBuyerMapping(id,(task,providers)=>providers.selectMappingCategory(task,input,actor));
 }
@@ -512,6 +531,8 @@ async function saveBuyerMapping(id,input,actor=accounts.session.user.displayName
   catch(error){return{...result,continued:false,message:'资料已保存。'+String(error.message||error).slice(0,400)};}
 }
 handle('buyer-analyze-mapping-colors',analyzeBuyerColors);
+handle('buyer-refresh-taobao-color-images',refreshBuyerTaobaoColorImages);
+handle('buyer-check-taobao-color-images',checkBuyerTaobaoColorImages);
 handle('buyer-prefill-mapping',(id,input)=>buyerEngine.queueMappingPrefill(id,input));
 handle('buyer-select-mapping-category',(id,input)=>selectBuyerMappingCategory(id,input));
 handle('buyer-save-mapping-exceptions',(id,input)=>saveBuyerMapping(id,input));
@@ -527,6 +548,7 @@ handle('buyer-erp-supplier-options',(id,options)=>{
 });
 handle('buyer-erp-supplier-select',(id,input)=>buyerEngine.selectErpSupplier(id,input,accounts.session.user.displayName||accounts.session.user.username||''));
 handle('buyer-collection-query',id=>buyerEngine.queryCollection(id));
+handle('buyer-collection-taobao',id=>buyerEngine.requestTaobaoGallery(id));
 const buyerDraftConvertAllowed=()=>buyerSettings.value.erpManaged?buyerSettings.value.erpDraftConvertConfirmed===true:buyerSettings.configured();
 handle('buyer-draft-list',async options=>{if(!authenticated())throw new Error('请先登录 TDL 账号');const result=await buyerProviders.draftList(options||{});return{...result,canConvertDrafts:buyerDraftConvertAllowed(),list:result.list.map(row=>({id:row.id,draftVersion:row.draftVersion,draftState:row.draftState,articleNo:row.articleNo,productName:row.productName,productTypeName:row.productTypeName,supplierName:row.supplierName,storeHouse:row.storeHouse,talkCost:row.talkCost,platformPrice:row.platformPrice,createTime:row.createTime,mainImage:row.mainImage}))};});
 handle('buyer-draft-detail',async id=>{if(!authenticated())throw new Error('请先登录 TDL 账号');return{...await buyerProviders.draftDetail(String(id||'')),canConvertDrafts:buyerDraftConvertAllowed()};});

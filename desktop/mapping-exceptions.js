@@ -102,7 +102,8 @@ function formContext(task,catalog,controls,category,memoryFields={},defaults={})
  const remaining=[...(a.missing||[]),...(a.mapped?.missing||[])];
  const basic=Object.entries(fields).map(([name,[label,dictType,required]])=>{
   const options=name==='sizeType'?Object.keys(sizeDictionaryTypes).map(value=>({label:value,value})):dictionaries.filter(row=>row.dictType===dictType&&row.label).map(row=>({label:String(row.label),value:String(row.label)}));
-  required=required||name==='storeHouse'&&remaining.some(reason=>/缺少 storeHouse|^互拓仓库字典未找到/.test(reason))||name==='company'&&remaining.includes('缺少 company');
+  required=required||name==='storeHouse'&&remaining.some(reason=>/缺少 storeHouse|^互拓仓库字典未找到/.test(reason))||name==='company'&&remaining.includes('缺少 company')
+   ||name==='technology'&&a.collection?.origin==='taobao_browser';
   return{name,label,type:name==='ageState'?'multi_select':'select',required,options,...(!options.length?{optionsUnavailable:true}:{})};
  });
  const materialOptions=[...new Set(dictionaries.filter(row=>row.dictType==='material_composition'&&row.label).map(row=>String(row.label).trim()).filter(Boolean))].map(value=>({label:value,value}));
@@ -137,9 +138,12 @@ function formContext(task,catalog,controls,category,memoryFields={},defaults={})
  plan.supplierGallery=a.supplierDetails?.images||[];
  const suggestedPairs=(review?.plan?.matches||[]).map(row=>({supplierId:row.supplierId,marketplaceId:row.marketplaceId,reason:row.reason}));
  const form={signature:signature(task),attributeSignature:attributeSignature(task,category?.categoryName),categoryName:category?.categoryName||'',categoryCode:category?.categoryAb||'',dynamic,basic,values,colors:plan,manualPairs:correction?.colorPairs||[],manualColors:hasManualColors(correction),suggestedPairs,colorAnalysis:{state:review?.state||'idle',error:review?.error||'',canAnalyze:plan.marketplace.some(row=>row.image)&&plan.suppliers.length>0&&(plan.suppliers.some(row=>row.image)||plan.supplierGallery.length>0)},liningDefaults:values.liningDefaults||[]};
+ const colorSizeEvidence=a.collection?.colorSizeEvidence;
+ const verifiedColor=plan.marketplace.find(row=>row.name===colorSizeEvidence?.colorName);
  form.sizeReview={
   supplierSizes:sortSizes(a.facts?.sizes),
   collectedMarketplaceSizes:intersectSizes([],a.collection?.sizes).marketplaceOnlySizes,
+  ...(verifiedColor?{browserColorSizes:{marketplaceId:verifiedColor.id,colorName:verifiedColor.name,sizes:sortSizes(colorSizeEvidence.sizes)}}:{}),
   verifiedMarketplaceSizes:verifiedSizesForPairs(correction,form.manualColors?form.manualPairs:suggestedPairs),
   verifiedMarketplaceColorIds:correction?.verifiedMarketplaceColorIds||[],
   marketplaceUrl:a.marketplace?.url||'',

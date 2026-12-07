@@ -78,8 +78,21 @@ export function prepareProductAttempt(payload, key = randomUUID()) {
 }
 
 export function validateProductPayload(payload){
-  const errors=validateDraftPayload(payload);
+  const complete=payload?.complete_state===0;
+  const {complete_state,stockCount,...base}=complete?payload:{};
+  const errors=validateDraftPayload(complete?base:payload,{allowArticleHyphen:complete});
+  if(Object.hasOwn(payload||{},'complete_state')&&!complete)errors.push('完整资料新增状态无效');
   if(!present(payload?.company))errors.push('缺少 company');
+  if(complete){
+    if(!Number.isSafeInteger(stockCount)||stockCount<0)errors.push('库存数量须为非负整数');
+    if(!present(payload.technology))errors.push('缺少 technology');
+    const pictures=payload.publicPicInfo;
+    const imageList=value=>Array.isArray(value)?value.filter(present):typeof value==='string'?value.split(',').map(item=>item.trim()).filter(Boolean):[];
+    const mainSquare=imageList(pictures?.mainPic11),mainPortrait=imageList(pictures?.mainPic34),detailImages=imageList(pictures?.detailPic);
+    if(!mainSquare.length&&!mainPortrait.length)errors.push('完整资料缺少公版主图');
+    if(mainSquare.length>5||mainPortrait.length>5)errors.push('完整资料单个主图版式最多上传5张');
+    if(detailImages.length<10||detailImages.length>50)errors.push('完整资料详情图要求10至50张，当前 '+detailImages.length+' 张');
+  }
   return errors;
 }
 
@@ -90,12 +103,13 @@ export const additionFields = new Set([
   'colorNo','colorPic','colorRemark','sizeList','downJacketInfo','qcReportInfo','extendedAttributes','publicPicInfo','talkCost','buyerName','fork',
   'qualityInspectionPdf','qualityInspectionUrl','nationalStandard'
 ]);
-export function validateDraftPayload(p) {
+export function validateDraftPayload(p,{allowArticleHyphen=false}={}) {
   if (!object(p)) return ['请求必须是商品资料对象'];
   const errors = [];
   for (const key of Object.keys(p)) if (!additionFields.has(key)) errors.push(`新增 DTO 不接收 ${key}`);
   for (const key of ['articleNo','productType','productTypeName','storeHouse','supplierName','supplierAb','pallet']) if (!present(p[key])) errors.push(`缺少 ${key}`);
-  if (present(p.articleNo) && !/^[A-Za-z0-9/]+$/.test(p.articleNo)) errors.push('货号须使用字母、数字或 /，不可使用中文或连字符');
+  const articlePattern=allowArticleHyphen?/^[A-Za-z0-9/]+(?:-[A-Za-z0-9/]+)*$/:/^[A-Za-z0-9/]+$/;
+  if (present(p.articleNo) && !articlePattern.test(p.articleNo)) errors.push(allowArticleHyphen?'完整资料的货号只支持字母、数字、/ 和 -':'货号须使用字母、数字或 /，不可使用中文或连字符');
   if (!['通用码','数值码','国际码'].includes(p.sizeType)) errors.push('尺码类型无效');
   if (!Array.isArray(p.sizeCategory) || !p.sizeCategory.length || p.sizeCategory.some(v => !present(v))) errors.push('尺码明细不能为空');
   if (!Array.isArray(p.colors) || !p.colors.length || p.colors.some(v => !present(v))) errors.push('颜色不能为空');

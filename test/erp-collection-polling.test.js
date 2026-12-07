@@ -182,3 +182,43 @@ test('手动查询与定时处理互斥，失败明确提示，重试依然只�
   await assert.rejects(()=>pending,/采集失败/);assert.equal(f.task.automation.state,'attention');assert.equal(f.engine.busy.size,0);assert.equal(f.task.automation.collectionPolling.state,'failed');
   f.providers.validateTask=validate;failed=false;assert.equal((await f.engine.queryCollection(f.task.id)).state,'waiting');assert.equal(posts,0);assert.equal(f.workflow.state.automationPaused,true);
 });
+
+test('互拓明确失败或持续等待五分钟时，原任务转用淘宝补采', async t => {
+  let posts = 0;
+  let title = '信息获取中';
+  const f = await fixture(t, async (_url, options) => {
+    if (options.method === 'POST') { posts++; return response({ some_num: 1 }); }
+    return response({ externalId: '12345678', title });
+  });
+  f.providers.collectTaobaoGallery = async () => ({ origin: 'taobao_browser', images: ['https://img.alicdn.com/main.jpg'] });
+  await f.engine.step(f.task);
+  assert.equal(f.task.automation.collectionPolling.state, 'waiting');
+  assert.equal(posts, 0, '已经存在的记录只查询');
+  f.advance(270000);
+  await f.engine.step(f.task);
+  assert.equal(f.task.automation.collectionPolling.source, undefined);
+  f.advance(30000);
+  await f.engine.step(f.task);
+  assert.equal(f.task.automation.collectionExternalId, '12345678');
+  assert.equal(f.task.automation.collectionPolling.source, 'taobao_browser');
+  assert.match(f.task.automation.collectionPolling.fallbackReason, /5 分钟/);
+  await f.engine.step(f.task);
+  assert.equal(f.task.automation.step, 'mapping');
+  assert.equal(f.task.automation.collection.origin, 'taobao_browser');
+  await f.workflow.patchAutomation(f.task.id, { step: 'collection_wait', state: 'waiting', collectionPolling: null });
+  title = '信息获取失败';
+  await f.engine.step(f.task);
+  assert.equal(f.task.automation.collectionPolling.source, 'taobao_browser');
+  assert.match(f.task.automation.collectionPolling.fallbackReason, /采集失败/);
+  assert.equal(posts, 0);
+});
+
+test('原互拓待审核提交结果未知时，不能用淘宝补采启动另一次保存', async t => {
+  const f = await fixture(t, async () => { throw new Error('不得请求互拓'); });
+  f.providers.collectTaobaoGallery = async () => { assert.fail('不得补采'); };
+  await f.workflow.patchAutomation(f.task.id, {
+    state: 'attention', collectionExternalId: '12345678', productAttempt: { key: 'original' }, productSubmission: { state: 'unknown' }
+  });
+  await assert.rejects(() => f.engine.requestTaobaoGallery(f.task.id), /请先核对当前商品/);
+  assert.equal(f.task.automation.productSubmission.state, 'unknown');
+});

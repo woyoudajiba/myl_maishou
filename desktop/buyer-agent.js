@@ -184,7 +184,9 @@ function createBuyerAgent({workflow, engine, providers, bridge, reviews, setting
     }
     if (a.step === 'marketplace' && waitingForUser) add('buyer_candidates','buyer_images','buyer_confirm_candidate');
     if (a.step === 'marketplace' && task.marketplaceSearch?.recovery?.kind === 'taobao_verification') add('buyer_open_taobao_verification');
-    if (['collection','collection_wait'].includes(a.step) && a.collectionExternalId) add('buyer_query_collection');
+    if (['collection','collection_wait'].includes(a.step) && a.collectionExternalId
+      && (a.collectionPolling?.source!=='taobao_browser'||state==='attention'
+        ||workflow.state.automationPaused&&!engine.singleTasks.has(task.id))) add('buyer_query_collection');
     if (a.step === 'mapping' && a.state === 'attention') {
       if (!submissionExists(a,{allowRejectedHistory:true})) add('buyer_mapping_form','buyer_prefill_mapping','buyer_select_erp_category','buyer_refresh_colors','buyer_images','buyer_save_mapping');
       if (!submissionExists(a)) add('buyer_erp_suppliers','buyer_select_erp_supplier');
@@ -210,7 +212,12 @@ function createBuyerAgent({workflow, engine, providers, bridge, reviews, setting
       supplierCandidates:a.searchCandidates?.length || 0, taobaoCandidates:task.marketplaceCandidates?.length || 0,
       draftId:a.step === 'draft_review' ? String(a.draftId || '') : '',
       receiptStatus:receipt ? 'verified' : a.productAttempt ? a.productSubmission?.state || 'prepared' : 'none',
-      collection:a.collectionExternalId ? {externalId:String(a.collectionExternalId), state:a.collectionPolling?.state || '', nextCheckAt:a.collectionPolling?.nextCheckAt || null} : null,
+      collection:a.collectionExternalId||a.collectionPolling?.source==='taobao_browser' ? {
+        externalId:String(a.collectionExternalId||''), source:a.collectionPolling?.source||'erp',
+        state:a.collectionPolling?.state||'', nextCheckAt:a.collectionPolling?.nextCheckAt||null,
+        ...(a.collectionPolling?.fallbackReason?{fallbackReason:short(a.collectionPolling.fallbackReason)}:{}),
+        ...(a.collection?.origin==='taobao_browser'?{downloadedImages:a.collection.images.length}:{})
+      } : null,
       nextPollSeconds, queuePaused:workflow.state.automationPaused
     };
   }
@@ -385,12 +392,13 @@ function createBuyerAgent({workflow, engine, providers, bridge, reviews, setting
       const stopped = ['attention','stopped'].includes(a.state);
       const needsSearch = a.step==='supplier_search' && stopped;
       const needsSource = fresh || (a.step==='source' && stopped);
-      const loginBlocked = /登录|验证|拖动滑块/.test(a.error || '') && ['supplier_details','marketplace'].includes(a.step);
+      const waitingOnGallery = ['collection','collection_wait'].includes(a.step) && a.collectionPolling?.source==='taobao_browser';
+      const loginBlocked = /登录|验证|拖动滑块/.test(a.error || '') && (['supplier_details','marketplace'].includes(a.step)||waitingOnGallery);
       let platforms;
       if (needsSource || needsSearch || loginBlocked) {
         platforms = needsSource || needsSearch ? searchPlatforms(a.supplierSearchRetry?.platforms || a.checkpoints?.search?.platforms) : [];
         if (needsSearch) platforms = platforms.filter(platform=>supplierSearch.incompletePlatforms(task).includes(platform));
-        const retryPlatform = a.step==='supplier_details' ? a.supplier?.platform : a.step==='marketplace' ? 'taobao' : task.sourceType;
+        const retryPlatform = a.step==='supplier_details' ? a.supplier?.platform : a.step==='marketplace'||waitingOnGallery ? 'taobao' : task.sourceType;
         const required = needsSource ? startPlatforms(task.sourceType,platforms)
           : needsSearch ? platforms : Object.hasOwn(platformEntries,retryPlatform) ? [retryPlatform] : [];
         if (required.length) {
@@ -522,7 +530,14 @@ function createBuyerAgent({workflow, engine, providers, bridge, reviews, setting
       const task=taskById(input.taskId);
       checkRevision(task,input);
       const form = await providers.mappingExceptionForm(task);
-      const result = await analyzeColors(task.id,{signature:form.signature,refresh:input.mode==='refresh',retry:input.mode==='match'});
+      checkRevision(task,input);
+      const result = await analyzeColors(task.id,{
+        signature:form.signature,refresh:input.mode==='refresh',retry:input.mode==='match',
+        browserRefresh:input.mode==='browser',browserRefreshCheck:input.mode==='browser_check'
+      });
+      if (input.mode==='browser'||input.mode==='browser_check') {
+        return {...status(task,true),colorRefreshState:result.colorRefreshState,refreshMessage:result.refreshMessage};
+      }
       return {...status(task,true), colorRefresh:short(result.refreshMessage || result.colorAnalysis?.error)};
     },
     async buyer_save_mapping(input) {

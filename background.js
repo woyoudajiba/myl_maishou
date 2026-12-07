@@ -102,7 +102,7 @@ async function desktopFetch(pair, pathname, options = {}) {
   if (!endpoint || typeof pair.token !== 'string' || !/^[a-f0-9]{64}$/.test(pair.token)) throw new Error('桌面配对信息无效');
   const manifest=chrome.runtime.getManifest();
   const response = await fetch(endpoint + pathname, { ...options, credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(12000),
-    headers: { 'X-Desktop-Token': pair.token, 'X-PC-Extension-Version':manifest.version, 'X-PC-Buyer-Protocol':'1', ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) } });
+    headers: { 'X-Desktop-Token': pair.token, 'X-PC-Extension-Version':manifest.version, 'X-PC-Buyer-Protocol':'1', 'X-PC-Taobao-Gallery':'1', ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) } });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result?.ok) throw new Error(result?.error || `桌面连接失败（HTTP ${response.status}）`);
   return result;
@@ -207,14 +207,29 @@ async function deliverTaobaoVerification(pair,command){
 }
 async function collectBuyerSource(pair,command){
   const url=new URL(command.detailUrl);if(!isCollectionPage(url,command.platform))throw new Error('买手商品来源地址无效');
-  const pageRole=command.slot==='source'?'source':'supplier';let lastError;
+  const taobaoGallery=command.slot==='taobao-gallery';
+  const taobaoColorRefresh=command.slot==='taobao-color-refresh';
+  const pageRole=command.slot==='source'||taobaoGallery||taobaoColorRefresh?'source':'supplier';let lastError;
   for(let attempt=0;attempt<=3;attempt++){
-    const tab=await chrome.tabs.create({url:url.href,active:false});let success=false,retryThisAttempt=false;
+    let tab,success=false,retryThisAttempt=false;
     try{
+      tab=await chrome.tabs.create({url:url.href,active:false});
       await prepareCollectionTab(tab.id,command.platform,url);
       let result;
       if(pageRole==='source'){
         result=await FindBuyerPage.waitForBuyerPage({read:async()=>(await chrome.scripting.executeScript({target:{tabId:tab.id},func:FindBuyerPage.scrapeBuyerPage,args:[{platform:command.platform,pageRole}]}))[0]?.result,sleep,pageRole});
+        if(taobaoColorRefresh){
+          const colorData=(await chrome.scripting.executeScript({target:{tabId:tab.id},func:FindBuyerPage.collectTaobaoColors,args:[url.searchParams.get('id')]}))[0]?.result;
+          if(colorData?.error)throw new Error(colorData.error);
+          if(!colorData||new URL(colorData.url).searchParams.get('id')!==url.searchParams.get('id'))throw new Error('淘宝页面已切换，未读取原商品颜色SKU');
+          result={...result,...colorData};
+        }
+        if(taobaoGallery){
+          const gallery=(await chrome.scripting.executeScript({target:{tabId:tab.id},func:FindBuyerPage.collectTaobaoGallery,args:[url.searchParams.get('id')]}))[0]?.result;
+          if(gallery?.error)throw new Error(gallery.error);
+          if(!gallery||new URL(gallery.url).searchParams.get('id')!==url.searchParams.get('id'))throw new Error('淘宝页面已切换，未取得原商品的图库');
+          result={...result,...gallery};
+        }
       }else{
         for(let qualityAttempt=0;qualityAttempt<=3;qualityAttempt++){
           if(qualityAttempt)await sleep(250*qualityAttempt);
@@ -225,16 +240,19 @@ async function collectBuyerSource(pair,command){
         }
         if(!result?.title||!result.images?.length)throw new Error('商品页面已打开，但未识别到商品主图或标题');
       }
-      await desktopFetch(pair,`/v1/browser-commands/${command.id}/ack`,{method:'POST',body:JSON.stringify({status:'accepted',result})});success=true;return;
+      await desktopFetch(pair,`/v1/browser-commands/${command.id}/ack`,{method:'POST',body:JSON.stringify({status:'accepted',result})});success=!taobaoGallery||result.quality?.state==='complete';return;
     }catch(error){
       lastError=error;
       const message=String(error.message||error);
       const permanent=/平台(?:需要|要求)登录|登录|验证码|安全验证|访问受限|商品页面跳转|来源地址无效/.test(message);
-      const retryable=!permanent&&(/platform_timeout|商品页面已打开|商品主图已读取|未识别到商品主图/.test(message)||error instanceof TypeError);
+      const retryable=!permanent&&(/platform_timeout|商品页面已打开|商品主图已读取|未识别到商品主图|Tabs cannot be edited right now/i.test(message)||error instanceof TypeError);
       retryThisAttempt=retryable&&attempt<3;
       if(!retryable||attempt===3)throw error;
       await sleep(350*(attempt+1));
-    }finally{if(success)await chrome.tabs.remove(tab.id).catch(()=>{});else if(retryThisAttempt)await chrome.tabs.remove(tab.id).catch(()=>{});else await chrome.tabs.update(tab.id,{active:true}).catch(()=>{});}
+    }finally{
+      if(tab&&(success||retryThisAttempt))await chrome.tabs.remove(tab.id).catch(()=>{});
+      else if(tab)await chrome.tabs.update(tab.id,{active:true}).catch(()=>{});
+    }
   }
   throw lastError||new Error('页面资料采集失败');
 }

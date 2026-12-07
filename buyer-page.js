@@ -164,6 +164,201 @@
     }
     return result;
   }
+  async function collectTaobaoGallery(expectedId) {
+    const page = new URL(location.href);
+    if (page.protocol !== 'https:' || !['item.taobao.com','detail.tmall.com'].includes(page.hostname)
+      || page.pathname !== '/item.htm' || expectedId && page.searchParams.get('id') !== expectedId) {
+      return { error: '淘宝页面已切换，未取得原商品的图库' };
+    }
+    const detailSelector = '#description,#J_DivItemDesc,#productDescription,#detail,#imageTextInfo-container,#imageTextInfo-content,[class*="tabDetailItem" i],[class*="detailDesc" i],[class*="descriptionContent" i],[class*="descV8" i],[class*="desc-content" i]';
+    const mainSelector = '[class*="PicGallery" i],[class*="MainPic" i],[class*="PicList" i],[class*="ImageViewer" i],[class*="carousel" i],#J_UlThumb,#J_ImgBooth';
+    const excluded = 'header,footer,nav,[class*="recommend" i],[class*="related" i],[class*="comment" i],[class*="review" i],[class*="shop" i],[class*="logo" i],[class*="qrcode" i]';
+    const skuGroups = '[data-property-name],[data-prop-name],[class*="skuItem" i],dl.tb-prop,dl.tm-sale-prop';
+    const photoAttributes = ['data-zoom-image','data-big','data-original','data-ks-lazyload','data-lazyload','data-src','data-url','data-img'];
+    const photoNodes = 'img,[role="img"],[style*="background-image"]';
+    const unique = values => [...new Set(values.filter(Boolean))];
+    const label = node => (node?.innerText || node?.textContent || '').trim();
+    const visible = node => node.getClientRects().length > 0 && getComputedStyle(node).visibility !== 'hidden';
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const imageUrl = raw => {
+      try {
+        const url = new URL(raw, location.href);
+        if (url.protocol !== 'https:' || url.username || url.password || url.port
+          || !/(^|\.)(alicdn\.com|taobaocdn\.com|tbcdn\.cn)$/i.test(url.hostname)
+          || !/\.(jpe?g|png|webp|gif|avif)(?:$|[_.])/i.test(url.pathname)
+          || /qrcode|loading|placeholder|spacer/i.test(url.pathname) || url.href.includes(',')) return '';
+        url.hash = '';
+        return url.href;
+      } catch { return ''; }
+    };
+    const photo = node => {
+      const candidates = [node, ...(node.closest('picture')?.querySelectorAll('source') || [])];
+      const alternatives = candidates.flatMap(candidate => ['data-srcset','srcset'].flatMap(attr => (candidate.getAttribute(attr) || '').split(','))).map(entry => {
+        const [url, descriptor] = entry.trim().split(/\s+/);
+        return { url, size: parseFloat(descriptor) || 0 };
+      }).sort((a,b) => b.size - a.size);
+      const style = getComputedStyle(node).backgroundImage;
+      const background = [...style.matchAll(/url\(["']?([^"')]+)["']?\)/g)].map(match => match[1]);
+      return [...photoAttributes.map(attr => node.getAttribute(attr)), ...alternatives.map(entry => entry.url),
+        node.currentSrc, node.getAttribute('src'), ...background].filter(Boolean).map(imageUrl).find(Boolean) || '';
+    };
+    const imagesIn = (selector, omit = '') => {
+      const nodes = new Set([...document.querySelectorAll(selector)].flatMap(root => [
+        ...(root.matches(photoNodes) ? [root] : []), ...root.querySelectorAll(photoNodes)
+      ]));
+      return [...nodes].filter(node => visible(node) && !node.closest(excluded) && (!omit || !node.closest(omit)));
+    };
+    const detailTab = [...document.querySelectorAll('[class*="tabTitleItem" i],[role="tab"]')]
+      .find(node => visible(node) && label(node) === '图文详情');
+    const detailImagesPresent = () => [...document.querySelectorAll(detailSelector)].some(root => root.querySelector('img'));
+    if (detailTab && (!detailImagesPresent() || !/isActive/i.test(String(detailTab.className)))) {
+      detailTab.click();
+      await sleep(350);
+    }
+    const groupLabel = node => node.getAttribute('data-property-name') || node.getAttribute('data-prop-name')
+      || label(node.querySelector(':scope > dt,:scope > [class*="label" i],:scope > [class*="title" i],[class*="labelWrapTitle" i] [title]'));
+    const group = pattern => [...document.querySelectorAll(skuGroups)].find(node => visible(node) && pattern.test(groupLabel(node)));
+    const options = node => node ? [...node.querySelectorAll('[data-value-name],[role="option"],dd li,[class*="skuValue" i],[class*="skuItemValue" i],[class*="valueItem--" i]')]
+      .filter(option => visible(option) && !option.matches('[class*="wrap" i],[class*="content" i],[class*="clip" i]') && !option.closest(excluded)) : [];
+    const optionLabel = node => (node.getAttribute('data-value-name') || node.getAttribute('title') || node.getAttribute('aria-label') || label(node)).trim();
+    const originalScroll = window.scrollY;
+    const detailPhotos = new Map();
+    let previous = '', stable = 0, unresolved = 0, detailFrames = 0, tooMany = false, lastChangeAt = Date.now();
+    const inspected = new Set();
+    try {
+      const loadTarget = document.querySelector(detailSelector);
+      if (loadTarget) loadTarget.scrollIntoView({block:'start',behavior:'instant'});
+      else window.scrollTo({top:Math.min(innerHeight,document.documentElement.scrollHeight),behavior:'instant'});
+      const deadline = Date.now() + 30000;
+      do {
+        await sleep(200);
+        const nodes = imagesIn(detailSelector, mainSelector);
+        const found = nodes.map(photo);
+        nodes.forEach((node,index) => {
+          if (node.tagName === 'IMG' || found[index]) detailPhotos.set(node, found[index] || detailPhotos.get(node) || '');
+        });
+        unresolved = [...detailPhotos.values()].filter(url => !url).length;
+        detailFrames = [...document.querySelectorAll(detailSelector)].flatMap(root => [...root.querySelectorAll('iframe')])
+          .filter(node => !node.closest(excluded) && visible(node)).length;
+        const signature = JSON.stringify([found, detailFrames, document.documentElement.scrollHeight]);
+        const changed = signature !== previous;
+        stable = changed ? 0 : stable + 1;
+        if (changed) lastChangeAt = Date.now();
+        previous = signature;
+        if (detailPhotos.size > 240) { tooMany = true; break; }
+        const batch = nodes.filter(node => !inspected.has(node)).slice(0,8);
+        const stableAfterQuiet = stable >= 3 && !batch.length && Date.now() - lastChangeAt >= 6000;
+        if (stable >= 3 && !batch.length && ((!unresolved && !detailFrames && detailPhotos.size) || stableAfterQuiet)) break;
+        for (const node of batch) {
+          if (Date.now() >= deadline) break;
+          inspected.add(node);
+          const rect = node.getBoundingClientRect();
+          if (rect.top < 0 || rect.bottom > innerHeight) {
+            node.scrollIntoView({block:'center',behavior:'instant'});
+            await sleep(75);
+          }
+        }
+        if (!nodes.length) {
+          const root = document.querySelector(detailSelector);
+          if (root) root.scrollIntoView({block:'start',behavior:'instant'});
+          else window.scrollBy({top:innerHeight * 0.65,behavior:'instant'});
+        }
+      } while (Date.now() < deadline);
+    } finally { window.scrollTo({top:originalScroll,behavior:'instant'}); }
+    const schemaImages = [];
+    for (const node of document.querySelectorAll('script[type="application/ld+json"]')) {
+      if (node.textContent.length > 500000) continue;
+      try {
+        const data = JSON.parse(node.textContent);
+        for (const item of [...[data].flat(), ...[data?.['@graph'] || []].flat()]) {
+          if (![item?.['@type']].flat().some(type => /^(Product|ProductGroup)$/i.test(type))) continue;
+          for (const value of [item.image].flat()) schemaImages.push(imageUrl(typeof value === 'string' ? value : value?.url));
+        }
+      } catch { /* Other sources can still identify the main gallery. */ }
+    }
+    const main = unique([imageUrl(document.querySelector('meta[property="og:image"]')?.content),
+      ...imagesIn(mainSelector, detailSelector).map(photo), ...schemaImages]);
+    const colorGroup = group(/^(颜色分类|颜色|色彩|色系|花色|color)\s*[:：]?$/i);
+    const colors = new Map();
+    for (const option of options(colorGroup)) {
+      const name = optionLabel(option);
+      if (!name || name.length > 100) continue;
+      const image = [...option.querySelectorAll(photoNodes),option].map(photo).find(Boolean) || '';
+      if (!colors.get(name) || image) colors.set(name, image);
+    }
+    const selectedColors = unique(options(colorGroup)
+      .filter(node => String(node.className||'').split(/\s+/).some(name=>/isSelected/i.test(name))
+        || node.getAttribute('aria-checked') === 'true' || node.getAttribute('data-selected') === 'true'
+        || !!node.querySelector('[aria-checked="true"],[class*="isSelected" i]'))
+      .map(optionLabel).filter(value => value.length <= 100));
+    // The size selector reflects the selected color. Only use it directly
+    // when there is a single color, and let the existing size review handle
+    // products whose sellable sizes depend on several color selections.
+    const sizes = colors.size === 1 ? unique(options(group(/^(尺码|尺寸|size)\s*[:：]?$/i))
+      .filter(node => !node.closest('[disabled],[aria-disabled="true"],[class*="disabled" i],[class*="soldout" i]'))
+      .map(optionLabel).filter(value => value.length <= 100)) : [];
+    const details = unique([...detailPhotos.values()]);
+    const imageGroups = { main, colors: unique([...colors.values()]), details };
+    const images = unique(Object.values(imageGroups).flat());
+    const missingFields = [];
+    if (!main.length) missingFields.push('商品主图');
+    if (!details.length || unresolved || detailFrames || stable < 3
+      || imagesIn(detailSelector, mainSelector).some(node => !inspected.has(node))) missingFields.push('完整详情图');
+    if (tooMany || images.length > 240) missingFields.push('商品图片超过 240 张');
+    return { url: location.href, images, imageGroups, colors: [...colors.keys()], colorOptions: [...colors].map(([name,image])=>({name,image})), selectedColors, sizes,
+      quality:{state:missingFields.length?'partial':'complete',pageRole:'source',missingFields,
+        imageCoverage:{detailImages:details.length,placeholders:unresolved+detailFrames,complete:missingFields.length===0}} };
+  }
+  async function collectTaobaoColors(expectedId) {
+    const page=new URL(location.href);
+    if(page.protocol!=='https:'||!['item.taobao.com','detail.tmall.com'].includes(page.hostname)
+      ||page.pathname!=='/item.htm'||expectedId&&page.searchParams.get('id')!==expectedId){
+      return {error:'淘宝页面已切换，未读取原商品颜色SKU'};
+    }
+    const label=node=>(node?.getAttribute('title')||node?.getAttribute('data-value-name')||node?.getAttribute('aria-label')||node?.innerText||node?.textContent||'').trim();
+    const visible=node=>node.getClientRects().length>0&&getComputedStyle(node).visibility!=='hidden';
+    const url=raw=>{
+      try{
+        const parsed=new URL(raw,page.href);
+        if(parsed.protocol!=='https:'||parsed.username||parsed.password||parsed.port
+          ||!/(^|\.)(alicdn\.com|taobaocdn\.com|tbcdn\.cn)$/i.test(parsed.hostname)
+          ||!/\.(jpe?g|png|webp|gif|avif)(?:$|[_.])/i.test(parsed.pathname)
+          ||/qrcode|loading|placeholder|spacer/i.test(parsed.pathname))return '';
+        parsed.hash='';return parsed.href;
+      }catch{return '';}
+    };
+    const groups=[...document.querySelectorAll('[data-property-name],[data-prop-name],[class*="skuItem" i],dl.tb-prop,dl.tm-sale-prop')];
+    const findGroup=pattern=>groups.find(node=>{
+      if(!visible(node))return false;
+      const title=node.getAttribute('data-property-name')||node.getAttribute('data-prop-name')
+        ||label(node.querySelector(':scope > dt,:scope > [class*="label" i],:scope > [class*="title" i],[class*="labelWrapTitle" i] [title]'));
+      return pattern.test(title);
+    });
+    const optionList=node=>node?[...node.querySelectorAll('[data-value-name],[role="option"],dd li,[class*="skuValue" i],[class*="skuItemValue" i],[class*="valueItem--" i]')]
+      .filter(option=>visible(option)&&!option.matches('[class*="wrap" i],[class*="content" i],[class*="clip" i]')):[];
+    const colorGroup=findGroup(/^(颜色分类|颜色|色彩|色系|花色|color)\s*[:：]?$/i);
+    const colors=new Map();
+    for(const option of optionList(colorGroup)){
+      const name=label(option);if(!name||name.length>100)continue;
+      const image=[...option.querySelectorAll('img,[role="img"],[style*="background-image"]'),option].flatMap(node=>{
+        const style=getComputedStyle(node).backgroundImage;
+        const backgrounds=[...style.matchAll(/url\(["']?([^"')]+)["']?\)/g)].map(match=>match[1]);
+        return [...['data-zoom-image','data-big','data-original','data-ks-lazyload','data-lazyload','data-src','data-url','data-img','src'].map(attr=>node.getAttribute(attr)),...backgrounds];
+      }).filter(Boolean).map(url).find(Boolean)||'';
+      if(!colors.get(name)||image)colors.set(name,image);
+    }
+    const selectedColors=optionList(colorGroup).filter(node=>String(node.className||'').split(/\s+/).some(name=>/isSelected/i.test(name))
+      ||node.getAttribute('aria-checked')==='true'||node.getAttribute('data-selected')==='true'
+      ||!!node.querySelector('[aria-checked="true"],[class*="isSelected" i]')).map(label).filter(Boolean);
+    const sizes=selectedColors.length===1?optionList(findGroup(/^(尺码|尺寸|size)\s*[:：]?$/i))
+      .filter(node=>!node.closest('[disabled],[aria-disabled="true"],[class*="disabled" i],[class*="soldout" i]')).map(label).filter(Boolean):[];
+    const imageGroups={main:[],colors:[...new Set([...colors.values()].filter(Boolean))],details:[]};
+    const images=imageGroups.colors;
+    const missingFields=!colors.size?['颜色SKU']:colors.size!==images.length?['完整颜色SKU图片']:[];
+    return {url:location.href,title:(document.querySelector('h1')?.innerText||document.title||'').trim().slice(0,1000),images,imageGroups,
+      colors:[...colors.keys()],colorOptions:[...colors].map(([name,image])=>({name,image})),selectedColors,sizes,
+      quality:{state:missingFields.length?'partial':'complete',pageRole:'source',missingFields,imageCoverage:{detailImages:0,placeholders:0,complete:missingFields.length===0}}};
+  }
   async function expandBuyerPage(input={}){
     const supplierPlatforms=new Set(['wsy','zwd','qcc','e3hui']),hostMap={wsy:['wsy.com'],zwd:['17zwd.com'],qcc:['17qcc.com'],e3hui:['e3hui.com','e3hui.cn']};
     const validHost=(host,domains)=>(domains||[]).some(domain=>host===domain||host.endsWith('.'+domain));
@@ -206,5 +401,5 @@
     if(!result?.title)throw new Error('商品主图已读取，但未识别到商品标题；请确认商品详情已加载完成后继续原任务');
     return result;
   }
-  root.FindBuyerPage={scrapeBuyerPage,expandBuyerPage,waitForBuyerPage};if(typeof module==='object'&&module.exports)module.exports=root.FindBuyerPage;
+  root.FindBuyerPage={scrapeBuyerPage,collectTaobaoGallery,collectTaobaoColors,expandBuyerPage,waitForBuyerPage};if(typeof module==='object'&&module.exports)module.exports=root.FindBuyerPage;
 })(globalThis);

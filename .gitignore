@@ -12,3 +12,4 @@ desktop/.build-app/
 .env.*
 !.env.example
 table-server/data/
+prompt.txt
